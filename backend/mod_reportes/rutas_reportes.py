@@ -33,6 +33,17 @@ def _mes_pedido(mes: str = None) -> str:
     return pedido
 
 
+def _rango_mes(mes: str):
+    """[desde, hasta) del mes. Comparar contra el rango usa el índice; strftime(col) no."""
+    anio, m = int(mes[:4]), int(mes[5:7])
+    siguiente = f"{anio + 1}-01" if m == 12 else f"{anio}-{m + 1:02d}"
+    return f"{mes}-01", f"{siguiente}-01"
+
+
+# Ventas que cuentan: cobradas o fiadas confirmadas. Fuera ANULADA y los pedidos de depósito sin cobrar.
+ESTADOS_VENTA_SQL = "('COMPLETADA', 'PAGADO_PENDIENTE_ENTREGA', 'ENTREGADA')"
+
+
 def _exigir_admin_activo(sesion: dict) -> int:
     """El rol lo dice el token, y además tiene que seguir siendo Admin activo.
     El body, el query y el localStorage no cuentan."""
@@ -68,12 +79,15 @@ def _sumar_venta_sin_iva(cursor, where_sql, params) -> float:
         JOIN ventas_cabecera c ON c.id = d.venta_id
         LEFT JOIN productos p ON p.id = d.producto_id
         JOIN (
-            SELECT venta_id, SUM(IFNULL(subtotal, 0)) AS lineas
-            FROM ventas_detalle
-            WHERE IFNULL(anulado, 0) = 0
-            GROUP BY venta_id
+            SELECT d2.venta_id, SUM(IFNULL(d2.subtotal, 0)) AS lineas
+            FROM ventas_detalle d2
+            JOIN ventas_cabecera c ON c.id = d2.venta_id
+            WHERE IFNULL(d2.anulado, 0) = 0 AND ''' + where_sql + '''
+            GROUP BY d2.venta_id
         ) base ON base.venta_id = d.venta_id
         WHERE IFNULL(d.anulado, 0) = 0 AND ''' + where_sql
+    # where_sql va dos veces: en la base (solo las ventas del período) y afuera.
+    params = tuple(params) * 2
     ultimo = None
     for precio in (
         "(IFNULL(c.total_venta, 0) - IFNULL(c.recargo_medio, 0))",
@@ -188,7 +202,36 @@ def asegurar_tablas_reportes():
     conexion.commit()
     conexion.close()
 
+
+# Sin estos, cada reporte (y el cierre Z) recorre todas las ventas de la historia.
+INDICES_REPORTES = (
+    "CREATE INDEX IF NOT EXISTS idx_ventas_cab_fecha ON ventas_cabecera (fecha_hora)",
+    "CREATE INDEX IF NOT EXISTS idx_ventas_cab_turno ON ventas_cabecera (turno_id)",
+    "CREATE INDEX IF NOT EXISTS idx_ventas_det_venta ON ventas_detalle (venta_id)",
+    "CREATE INDEX IF NOT EXISTS idx_ventas_det_producto ON ventas_detalle (producto_id)",
+    "CREATE INDEX IF NOT EXISTS idx_ventas_mixtos_venta ON ventas_pagos_mixtos (venta_id)",
+    "CREATE INDEX IF NOT EXISTS idx_lotes_producto ON lotes_stock (producto_id)",
+    "CREATE INDEX IF NOT EXISTS idx_turnos_apertura ON turnos_caja (fecha_hora_apertura)",
+    "CREATE INDEX IF NOT EXISTS idx_gastos_fecha ON gastos_operativos (fecha)",
+    "CREATE INDEX IF NOT EXISTS idx_mermas_fecha ON registro_mermas (fecha_hora)",
+)
+
+
+def asegurar_indices_reportes():
+    conexion = obtener_conexion()
+    try:
+        for sql in INDICES_REPORTES:
+            try:
+                conexion.execute(sql)
+            except sqlite3.OperationalError:
+                pass  # tabla que esta instalación todavía no creó
+        conexion.commit()
+    finally:
+        conexion.close()
+
+
 asegurar_tablas_reportes()
+asegurar_indices_reportes()
 
 # 1. ACTUALIZAMOS EL MODELO PARA SABER QUIÉN PIDE
 class ProductoFaltante(BaseModel):
@@ -271,42 +314,38 @@ def obtener_alertas_dashboard():
 # --- 2. LA VERDAD DE LA MILANESA: GANANCIA NETA REAL ---
 @router.get("/ganancia_neta", dependencies=[Depends(VerificarRol(["ADMIN"]))])
 def calcular_ganancia_neta(mes: str = None):
-    mes = _mes_ar(mes)
+    mes = _mes_pedido(mes)
+    desde, hasta = _rango_mes(mes)
 
     conexion = obtener_conexion()
     conexion.row_factory = sqlite3.Row
     cursor = conexion.cursor()
 
     try:
-        # 1. INGRESOS BRUTOS (Toda la plata de ventas cobradas o fiadas confirmadas)
-        cursor.execute('''
-            SELECT SUM(total_venta) FROM ventas_cabecera 
-            WHERE strftime('%Y-%m', fecha_hora) = ? 
-            AND estado IN ('COMPLETADA', 'PAGADO_PENDIENTE_ENTREGA', 'ENTREGADA')
-        ''', (mes,))
-        ingresos = cursor.fetchone()[0] or 0.0
-
-        comisiones = 0.0
-        try:
-            cursor.execute('''
-                SELECT IFNULL(SUM(comision_medio), 0) FROM ventas_cabecera
-                WHERE strftime('%Y-%m', fecha_hora) = ?
-                AND estado IN ('COMPLETADA', 'PAGADO_PENDIENTE_ENTREGA', 'ENTREGADA')
-            ''', (mes,))
-            comisiones = cursor.fetchone()[0] or 0.0
-        except sqlite3.OperationalError:
-            comisiones = 0.0
+        # 1. Lo cobrado o fiado confirmado, con sus comisiones y recargos: una sola pasada.
+        cursor.execute(f'''
+            SELECT IFNULL(SUM(total_venta), 0) AS ingresos,
+                   IFNULL(SUM(comision_medio), 0) AS comisiones,
+                   IFNULL(SUM(recargo_medio), 0) AS recargos
+            FROM ventas_cabecera
+            WHERE fecha_hora >= ? AND fecha_hora < ?
+              AND estado IN {ESTADOS_VENTA_SQL}
+        ''', (desde, hasta))
+        cab = cursor.fetchone()
+        ingresos = float(cab["ingresos"] or 0)
+        comisiones = float(cab["comisiones"] or 0)
+        recargos = float(cab["recargos"] or 0)
 
         # 2. CMV: costo del lote al momento de vender. Ventas viejas (NULL) usan el maestro.
-        cursor.execute('''
+        cursor.execute(f'''
             SELECT SUM(v.cantidad * COALESCE(v.costo_unitario_historico, p.costo_sin_iva, 0))
             FROM ventas_detalle v
             JOIN ventas_cabecera c ON v.venta_id = c.id
             LEFT JOIN productos p ON v.producto_id = p.id
-            WHERE strftime('%Y-%m', c.fecha_hora) = ?
-            AND c.estado IN ('COMPLETADA', 'PAGADO_PENDIENTE_ENTREGA', 'ENTREGADA')
+            WHERE c.fecha_hora >= ? AND c.fecha_hora < ?
+            AND c.estado IN {ESTADOS_VENTA_SQL}
             AND IFNULL(v.anulado, 0) = 0
-        ''', (mes,))
+        ''', (desde, hasta))
         costos_mercaderia = cursor.fetchone()[0] or 0.0
 
         # 3. GASTOS OPERATIVOS FIJOS (Los que cargaste en el módulo de Gastos)
@@ -316,10 +355,10 @@ def calcular_ganancia_neta(mes: str = None):
             SELECT SUM(g.monto) 
             FROM gastos_operativos g
             JOIN categorias_gasto c ON g.categoria_id = c.id
-            WHERE strftime('%Y-%m', g.fecha) = ?
+            WHERE g.fecha >= ? AND g.fecha < ?
             AND IFNULL(c.tipo_categoria, 'OPERATIVO') = 'OPERATIVO'
             AND IFNULL(g.estado, 'ACTIVO') = 'ACTIVO'
-        ''', (mes,))
+        ''', (desde, hasta))
         gastos = cursor.fetchone()[0] or 0.0
 
         sueldos_comprometidos = _calcular_sueldos_comprometidos(cursor, mes)
@@ -330,8 +369,8 @@ def calcular_ganancia_neta(mes: str = None):
         try:
             cursor.execute('''
                 SELECT IFNULL(SUM(costo_perdido), 0) FROM registro_mermas
-                WHERE strftime('%Y-%m', fecha_hora) = ?
-            ''', (mes,))
+                WHERE fecha_hora >= ? AND fecha_hora < ?
+            ''', (desde, hasta))
             mermas = cursor.fetchone()[0] or 0.0
         except sqlite3.OperationalError:
             mermas = 0.0
@@ -340,21 +379,10 @@ def calcular_ganancia_neta(mes: str = None):
         # El recargo de tarjeta no es venta: si ya cubrió la comisión, esa comisión no se resta de nuevo.
         ventas_sin_iva = _sumar_venta_sin_iva(
             cursor,
-            """strftime('%Y-%m', c.fecha_hora) = ?
-               AND c.estado IN ('COMPLETADA', 'PAGADO_PENDIENTE_ENTREGA', 'ENTREGADA')""",
-            (mes,),
+            f"c.fecha_hora >= ? AND c.fecha_hora < ? AND c.estado IN {ESTADOS_VENTA_SQL}",
+            (desde, hasta),
         )
-        recargos = 0.0
-        try:
-            cursor.execute('''
-                SELECT IFNULL(SUM(recargo_medio), 0) FROM ventas_cabecera
-                WHERE strftime('%Y-%m', fecha_hora) = ?
-                AND estado IN ('COMPLETADA', 'PAGADO_PENDIENTE_ENTREGA', 'ENTREGADA')
-            ''', (mes,))
-            recargos = cursor.fetchone()[0] or 0.0
-        except sqlite3.OperationalError:
-            recargos = 0.0
-        comision_no_cubierta = max(0.0, float(comisiones) - float(recargos))
+        comision_no_cubierta = max(0.0, comisiones - recargos)
 
         # 4. MATEMÁTICA PURA DE NEGOCIOS (hechos: no mezcla proyección)
         ganancia_neta = ventas_sin_iva - costos_mercaderia - comision_no_cubierta - gastos - mermas
@@ -366,8 +394,8 @@ def calcular_ganancia_neta(mes: str = None):
         try:
             cursor.execute('''
                 SELECT IFNULL(SUM(monto), 0) FROM retiros_dueno
-                WHERE strftime('%Y-%m', fecha_hora) = ? AND estado = 'ACTIVO'
-            ''', (mes,))
+                WHERE fecha_hora >= ? AND fecha_hora < ? AND estado = 'ACTIVO'
+            ''', (desde, hasta))
             retiros_dueno = cursor.fetchone()[0] or 0.0
         except sqlite3.OperationalError:
             retiros_dueno = 0.0
@@ -559,34 +587,35 @@ def obtener_ranking_productos(periodo: str = "dia", mes: str = None, limit: int 
 
     hoy = _hoy_ar_iso()
     tope = max(1, min(int(limit or 10), 100))
+    filtro = "vc.fecha_hora >= ? AND vc.fecha_hora < ?"
     if mes:
-        filtro = "strftime('%Y-%m', vc.fecha_hora) = ?"
-        params = (_mes_ar(mes),)
+        params = _rango_mes(_mes_pedido(mes))
     elif periodo == "dia":
-        filtro = "date(vc.fecha_hora) = ?"
-        params = (hoy,)
+        params = (hoy, (_ahora_ar() + timedelta(days=1)).strftime("%Y-%m-%d"))
     elif periodo == "semana":
-        filtro = "date(vc.fecha_hora) >= date(?, '-7 days')"
-        params = (hoy,)
+        params = ((_ahora_ar() - timedelta(days=7)).strftime("%Y-%m-%d"),
+                  (_ahora_ar() + timedelta(days=1)).strftime("%Y-%m-%d"))
     else:
-        filtro = "strftime('%Y-%m', vc.fecha_hora) = ?"
-        params = (_mes_ar(),)
+        params = _rango_mes(_mes_ar())
 
     query = f'''
-        SELECT p.nombre, SUM(vd.cantidad) as total_vendido, SUM(vd.subtotal) as recaudacion
+        SELECT p.nombre, IFNULL(p.unidad_medida, 'Unidad') AS unidad_medida,
+               SUM(vd.cantidad) as total_vendido, SUM(vd.subtotal) as recaudacion
         FROM ventas_detalle vd
         JOIN ventas_cabecera vc ON vd.venta_id = vc.id
         JOIN productos p ON vd.producto_id = p.id
         WHERE {filtro}
-        AND vc.estado != 'ANULADA'
+        AND vc.estado IN {ESTADOS_VENTA_SQL}
+        AND IFNULL(vd.anulado, 0) = 0
         GROUP BY p.id
-        ORDER BY total_vendido DESC
+        ORDER BY recaudacion DESC
         LIMIT {tope}
     '''
-    cursor.execute(query, params)
-    ranking = cursor.fetchall()
-    conexion.close()
-    return [dict(r) for r in ranking]
+    try:
+        cursor.execute(query, params)
+        return [dict(r) for r in cursor.fetchall()]
+    finally:
+        conexion.close()
 
 # --- 3. BAJA ROTACIÓN (Los "Clavos" que no se mueven) ---
 @router.get("/baja_rotacion", dependencies=[Depends(VerificarRol(["ADMIN"]))])
@@ -597,24 +626,30 @@ def productos_sin_salida():
     try:
         # EL ARREGLO: Calcula dias_clavado y filtra los ingresados hoy
         hoy = _hoy_ar_iso()
-        query = '''
+        hace_30 = (_ahora_ar() - timedelta(days=30)).strftime("%Y-%m-%d")
+        query = f'''
             SELECT p.id as producto_id, p.nombre, 
                    SUM(l.cantidad_disponible) as stock_estancado,
                    CAST(julianday(?) - julianday(MIN(l.fecha_ingreso)) AS INTEGER) as dias_clavado
             FROM productos p
             JOIN lotes_stock l ON p.id = l.producto_id
             WHERE l.cantidad_disponible > 0 AND l.estado_lote = 'Activo'
-            AND l.fecha_ingreso <= date(?, '-30 days')
-            AND p.id NOT IN (
-                SELECT vd.producto_id
+            AND l.fecha_ingreso <= ?
+            AND p.activo = 1
+            AND IFNULL(p.controla_stock, 1) = 1
+            AND NOT EXISTS (
+                SELECT 1
                 FROM ventas_detalle vd
                 JOIN ventas_cabecera vc ON vd.venta_id = vc.id
-                WHERE date(vc.fecha_hora) >= date(?, '-30 days')
-                AND vc.estado != 'ANULADA'
+                WHERE vd.producto_id = p.id
+                AND vc.fecha_hora >= ?
+                AND vc.estado IN {ESTADOS_VENTA_SQL}
+                AND IFNULL(vd.anulado, 0) = 0
             )
             GROUP BY p.id
+            ORDER BY dias_clavado DESC
         '''
-        cursor.execute(query, (hoy, hoy, hoy))
+        cursor.execute(query, (hoy, hace_30, hace_30))
         estancados = [dict(e) for e in cursor.fetchall()]
         return estancados
     finally:
@@ -626,14 +661,14 @@ def ventas_por_metodo(mes: str = None):
     conexion.row_factory = sqlite3.Row
     cursor = conexion.cursor()
     try:
-        query = '''
+        query = f'''
             WITH VentasPuras AS (
                 -- 1. Ventas puras (Toman el nombre tal cual viene de la caja principal)
                 SELECT metodo_pago, COUNT(id) as cantidad_transacciones, SUM(total_venta) as total_dinero
                 FROM ventas_cabecera
-                WHERE strftime('%Y-%m', fecha_hora) = ?
+                WHERE fecha_hora >= ? AND fecha_hora < ?
                 AND metodo_pago != 'MIXTO'
-                AND estado != 'ANULADA'
+                AND estado IN {ESTADOS_VENTA_SQL}
                 GROUP BY metodo_pago
             ),
             VentasMixtas AS (
@@ -650,8 +685,8 @@ def ventas_por_metodo(mes: str = None):
                     SUM(vm.monto) as total_dinero
                 FROM ventas_pagos_mixtos vm
                 JOIN ventas_cabecera vc ON vm.venta_id = vc.id
-                WHERE strftime('%Y-%m', vc.fecha_hora) = ?
-                AND vc.estado != 'ANULADA'
+                WHERE vc.fecha_hora >= ? AND vc.fecha_hora < ?
+                AND vc.estado IN {ESTADOS_VENTA_SQL}
                 GROUP BY metodo_pago_traducido
             )
             -- 3. Unimos y sumamos todo bajo los nombres ya unificados
@@ -674,8 +709,8 @@ def ventas_por_metodo(mes: str = None):
             GROUP BY metodo_pago_traducido
             ORDER BY total_dinero DESC
         '''
-        mes = _mes_ar(mes)
-        cursor.execute(query, (mes, mes))
+        desde, hasta = _rango_mes(_mes_pedido(mes))
+        cursor.execute(query, (desde, hasta, desde, hasta))
         metodos = [dict(row) for row in cursor.fetchall()]
         return metodos
     except Exception as e:
@@ -779,15 +814,16 @@ def detalle_ventas_por_hora(hora: str):
     cursor = conexion.cursor()
     try:
         # Buscamos los tickets cruzando exactamente fecha y hora formadas
-        query = '''
-            SELECT id, numero_ticket, metodo_pago, total_venta, cajero_nombre
+        query = f'''
+            SELECT id, id AS numero_ticket, metodo_pago, total_venta, cajero_nombre
             FROM ventas_cabecera
-            WHERE date(fecha_hora) = ?
+            WHERE fecha_hora >= ? AND fecha_hora < ?
             AND strftime('%H', fecha_hora) = ?
-            AND estado != 'ANULADA'
+            AND estado IN {ESTADOS_VENTA_SQL}
             ORDER BY fecha_hora DESC
         '''
-        cursor.execute(query, (fecha_hoy, hora_corta))
+        manana = (datetime.now(ZONA_AR) + timedelta(days=1)).strftime("%Y-%m-%d")
+        cursor.execute(query, (fecha_hoy, manana, hora_corta))
         tickets = [dict(row) for row in cursor.fetchall()]
         
         return {"hora": hora, "tickets": tickets}
@@ -800,7 +836,8 @@ def detalle_ventas_por_hora(hora: str):
 
 @router.get("/cierres", dependencies=[Depends(VerificarRol(["ADMIN"]))])
 def listar_cierres_mes(mes: str = None, incluir_oficina: bool = False):
-    mes = _mes_ar(mes)
+    mes = _mes_pedido(mes)
+    desde, hasta = _rango_mes(mes)
     conexion = obtener_conexion()
     conexion.row_factory = sqlite3.Row
     cursor = conexion.cursor()
@@ -809,29 +846,39 @@ def listar_cierres_mes(mes: str = None, incluir_oficina: bool = False):
             SELECT COUNT(*)
             FROM turnos_caja t
             LEFT JOIN cajas_fisicas cf ON t.caja_id = cf.id
-            WHERE strftime('%Y-%m', t.fecha_hora_apertura) = ?
+            WHERE t.fecha_hora_apertura >= ? AND t.fecha_hora_apertura < ?
               AND IFNULL(cf.solo_admin, 0) = 1
-        ''', (mes,))
+        ''', (desde, hasta))
         ocultos_oficina = cursor.fetchone()[0] or 0
 
-        cursor.execute('''
-            WITH ventas_turno AS (
+        # Todo se agrega solo sobre los turnos abiertos en el mes, no sobre la historia entera.
+        cursor.execute(f'''
+            WITH turnos_mes AS (
+                SELECT id FROM turnos_caja
+                WHERE fecha_hora_apertura >= ? AND fecha_hora_apertura < ?
+            ),
+            cab AS (
+                SELECT id, turno_id, total_venta, comision_medio, recargo_medio
+                FROM ventas_cabecera
+                WHERE turno_id IN (SELECT id FROM turnos_mes)
+                  AND estado IN {ESTADOS_VENTA_SQL}
+            ),
+            ventas_turno AS (
                 SELECT turno_id,
                        COUNT(id) AS tickets,
                        IFNULL(SUM(total_venta), 0) AS ventas,
                        IFNULL(SUM(IFNULL(comision_medio, 0)), 0) AS comision,
                        IFNULL(SUM(IFNULL(recargo_medio, 0)), 0) AS recargo
-                FROM ventas_cabecera
-                WHERE estado IN ('COMPLETADA', 'PAGADO_PENDIENTE_ENTREGA', 'ENTREGADA')
+                FROM cab
                 GROUP BY turno_id
             ),
             cmv_turno AS (
                 SELECT c.turno_id,
                        IFNULL(SUM(d.cantidad * COALESCE(d.costo_unitario_historico, p.costo_sin_iva, 0)), 0) AS cmv
                 FROM ventas_detalle d
-                JOIN ventas_cabecera c ON d.venta_id = c.id
+                JOIN cab c ON d.venta_id = c.id
                 LEFT JOIN productos p ON d.producto_id = p.id
-                WHERE c.estado IN ('COMPLETADA', 'PAGADO_PENDIENTE_ENTREGA', 'ENTREGADA')
+                WHERE IFNULL(d.anulado, 0) = 0
                 GROUP BY c.turno_id
             ),
             venta_neta_turno AS (
@@ -845,14 +892,16 @@ def listar_cierres_mes(mes: str = None, incluir_oficina: bool = False):
                            ) / (1.0 + IFNULL(p.porcentaje_iva, 21) / 100.0)
                        ), 0) AS neta
                 FROM ventas_detalle d
-                JOIN ventas_cabecera c ON c.id = d.venta_id
+                JOIN cab c ON c.id = d.venta_id
                 LEFT JOIN productos p ON p.id = d.producto_id
                 JOIN (
-                    SELECT venta_id, SUM(IFNULL(subtotal, 0)) AS lineas
-                    FROM ventas_detalle
-                    GROUP BY venta_id
+                    SELECT d2.venta_id, SUM(IFNULL(d2.subtotal, 0)) AS lineas
+                    FROM ventas_detalle d2
+                    JOIN cab c2 ON c2.id = d2.venta_id
+                    WHERE IFNULL(d2.anulado, 0) = 0
+                    GROUP BY d2.venta_id
                 ) base ON base.venta_id = d.venta_id
-                WHERE c.estado IN ('COMPLETADA', 'PAGADO_PENDIENTE_ENTREGA', 'ENTREGADA')
+                WHERE IFNULL(d.anulado, 0) = 0
                 GROUP BY c.turno_id
             )
             SELECT t.id, t.caja_id, t.fecha_hora_apertura, t.fecha_hora_cierre,
@@ -872,10 +921,10 @@ def listar_cierres_mes(mes: str = None, incluir_oficina: bool = False):
             LEFT JOIN ventas_turno vt ON vt.turno_id = t.id
             LEFT JOIN cmv_turno ct ON ct.turno_id = t.id
             LEFT JOIN venta_neta_turno vn ON vn.turno_id = t.id
-            WHERE strftime('%Y-%m', t.fecha_hora_apertura) = ?
+            WHERE t.id IN (SELECT id FROM turnos_mes)
               AND (? = 1 OR IFNULL(cf.solo_admin, 0) = 0)
             ORDER BY t.fecha_hora_apertura DESC
-        ''', (mes, 1 if incluir_oficina else 0))
+        ''', (desde, hasta, 1 if incluir_oficina else 0))
         return {
             "cierres": [dict(r) for r in cursor.fetchall()],
             "mes": mes,
@@ -895,6 +944,7 @@ def listar_faltantes_sobres(mes: str = None, sesion: dict = Depends(VerificarRol
     """
     _exigir_admin_activo(sesion)
     mes = _mes_pedido(mes)
+    desde, hasta = _rango_mes(mes)
     vacio = {"mes": mes, "cajeros": [], "sobres": [], "sin_contar": 0, "sin_contar_anteriores": 0, "total_faltante": 0.0}
     conexion = obtener_conexion()
     conexion.row_factory = sqlite3.Row
@@ -909,20 +959,20 @@ def listar_faltantes_sobres(mes: str = None, sesion: dict = Depends(VerificarRol
               AND p.cuenta = 'CAJA_FUERTE'
               AND p.origen_tipo IN ('CIERRE_TURNO', 'SANGRIA')
               AND p.diferencia < -0.009
-              AND strftime('%Y-%m', p.fecha_hora) = ?
+              AND p.fecha_hora >= ? AND p.fecha_hora < ?
             ORDER BY cajero, p.fecha_hora, p.id
-        ''', (mes,)).fetchall()
-        def _pendientes(corte, comparacion):
+        ''', (desde, hasta)).fetchall()
+        def _pendientes(filtro, params):
             return conexion.execute(f'''
                 SELECT COUNT(*)
                 FROM tesoreria_pendientes
                 WHERE estado = 'PENDIENTE'
                   AND cuenta = 'CAJA_FUERTE'
                   AND origen_tipo IN ('CIERRE_TURNO', 'SANGRIA')
-                  AND strftime('%Y-%m', fecha_hora) {comparacion} ?
-            ''', (corte,)).fetchone()[0] or 0
-        sin_contar = _pendientes(mes, "=")
-        sin_contar_anteriores = _pendientes(mes, "<")
+                  AND {filtro}
+            ''', params).fetchone()[0] or 0
+        sin_contar = _pendientes("fecha_hora >= ? AND fecha_hora < ?", (desde, hasta))
+        sin_contar_anteriores = _pendientes("fecha_hora < ?", (desde,))
     except sqlite3.OperationalError as e:
         if "no such table" in str(e).lower():
             return vacio
@@ -970,23 +1020,24 @@ def listar_faltantes_sobres(mes: str = None, sesion: dict = Depends(VerificarRol
 
 @router.get("/ventas_por_dia", dependencies=[Depends(VerificarRol(["ADMIN"]))])
 def ventas_por_dia(mes: str = None):
-    mes = _mes_ar(mes)
+    mes = _mes_pedido(mes)
+    desde, hasta = _rango_mes(mes)
     conexion = obtener_conexion()
     conexion.row_factory = sqlite3.Row
     cursor = conexion.cursor()
     try:
-        cursor.execute('''
+        cursor.execute(f'''
             SELECT date(fecha_hora) as dia,
                    COUNT(id) as tickets,
                    IFNULL(SUM(total_venta), 0) as total,
                    IFNULL(SUM(CASE WHEN UPPER(metodo_pago) LIKE '%EFECTIVO%' THEN total_venta ELSE 0 END), 0) as efectivo,
                    IFNULL(SUM(CASE WHEN UPPER(metodo_pago) IN ('CUENTA CORRIENTE', 'FIADO') THEN total_venta ELSE 0 END), 0) as fiado
             FROM ventas_cabecera
-            WHERE strftime('%Y-%m', fecha_hora) = ?
-              AND estado != 'ANULADA'
+            WHERE fecha_hora >= ? AND fecha_hora < ?
+              AND estado IN {ESTADOS_VENTA_SQL}
             GROUP BY date(fecha_hora)
             ORDER BY dia
-        ''', (mes,))
+        ''', (desde, hasta))
         return {"dias": [dict(r) for r in cursor.fetchall()], "mes": mes}
     finally:
         conexion.close()

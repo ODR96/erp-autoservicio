@@ -50,6 +50,10 @@ async function apiReportes(path, opciones) {
     return res.json();
 }
 
+let tabActiva = 'rentabilidad';
+// Pestaña → mes con el que se cargó. Se carga solo la que se mira; cambiar de mes las vuelve viejas.
+const tabsCargadas = new Map();
+
 function cambiarTabReporte(id) {
     document.querySelectorAll('.tab-reporte').forEach((el) => el.classList.add('d-none'));
     document.getElementById(`tab-${id}`).classList.remove('d-none');
@@ -58,6 +62,32 @@ function cambiarTabReporte(id) {
         btn.classList.toggle('active', on);
         btn.classList.toggle('text-secondary', !on);
     });
+    tabActiva = id;
+    cargarTab(id);
+}
+
+async function cargarTab(id, forzar = false) {
+    const cargador = CARGADORES_TAB[id];
+    if (!cargador) return;
+    const mes = mesElegido();
+    if (!forzar && tabsCargadas.get(id) === mes) return;
+    tabsCargadas.set(id, mes);
+    try {
+        await cargador();
+    } catch (e) {
+        tabsCargadas.delete(id);
+        if (String(e.message) === '401' || String(e.message) === '403') return;
+        console.error(e);
+        Swal.fire('Reportes', 'No se pudieron cargar los datos.', 'error');
+    }
+}
+
+function cantidadConUnidad(cantidad, unidad) {
+    const n = Number(cantidad) || 0;
+    const u = String(unidad || '').toLowerCase();
+    const pesable = u.startsWith('kg') || u.startsWith('kilo') || u.startsWith('gr') || u.startsWith('lit') || u === 'l';
+    const txt = n.toLocaleString('es-AR', { maximumFractionDigits: pesable ? 3 : 2 });
+    return pesable ? `${txt} ${escHtml(unidad)}` : txt;
 }
 
 function filaVacia(colspan, texto) {
@@ -101,30 +131,39 @@ async function cargarRentabilidad() {
         apiReportes(`/reportes/ganancia_neta?mes=${encodeURIComponent(mes)}`),
         apiReportes(`/reportes/ganancia_neta?mes=${encodeURIComponent(prev)}`),
     ]);
-    if (actual.error) {
-        tbody.innerHTML = filaVacia(4, actual.error);
+    if (actual.error || actual.detail) {
+        tbody.innerHTML = filaVacia(4, escHtml(actual.error || actual.detail));
         return;
     }
     const a = resumenDe(actual);
-    const b = resumenDe(anterior.error ? {} : anterior);
+    const b = resumenDe((anterior.error || anterior.detail) ? {} : anterior);
+    // tipo: 'info' no se colorea, 'bueno' sube = verde, 'costo' sube = rojo, 'total' en negrita.
+    // Las filas de 'Ventas sin IVA' a 'Mermas' son exactamente la cuenta de la ganancia neta.
     const lineas = [
-        ['Ventas', a['1_ingresos_por_ventas'], b['1_ingresos_por_ventas']],
-        ['CMV (costo mercadería)', a['2_costo_de_la_mercaderia'], b['2_costo_de_la_mercaderia']],
-        ['Gastos del local', a['3_gastos_del_local'], b['3_gastos_del_local']],
-        ['Mermas', a['8_mermas_del_mes'], b['8_mermas_del_mes']],
-        ['Comisiones de cobro', a['9_comisiones_medios'], b['9_comisiones_medios']],
-        ['Ganancia neta', a['4_GANANCIA_NETA_PURA'], b['4_GANANCIA_NETA_PURA']],
-        ['Sueldos pendientes de liquidar', a['6_sueldos_comprometidos'], b['6_sueldos_comprometidos']],
-        ['Piso operativo (gastos + sueldos)', a['7_piso_operativo_mes'], b['7_piso_operativo_mes']],
+        ['Cobrado (con IVA y recargos)', '1_ingresos_por_ventas', 'info'],
+        ['Ventas sin IVA', 'ventas_sin_iva', 'bueno'],
+        ['− CMV (costo de lo vendido)', '2_costo_de_la_mercaderia', 'costo'],
+        ['− Comisión que no cubrió el recargo', 'comision_no_cubierta', 'costo'],
+        ['− Gastos del local', '3_gastos_del_local', 'costo'],
+        ['− Mermas', '8_mermas_del_mes', 'costo'],
+        ['= Ganancia neta', '4_GANANCIA_NETA_PURA', 'total'],
+        ['Retiraste', 'retiros_dueno', 'info'],
+        ['Quedó en el negocio', 'quedo_en_el_negocio', 'bueno'],
+        ['Sueldos pendientes de liquidar', '6_sueldos_comprometidos', 'costo'],
+        ['Piso operativo (gastos + sueldos)', '7_piso_operativo_mes', 'costo'],
     ];
     cacheRentabilidad = [['Concepto', mes, prev, 'Dif.']];
-    tbody.innerHTML = lineas.map(([nombre, va, vb]) => {
-        const n = Number(va) || 0;
-        const o = Number(vb) || 0;
+    tbody.innerHTML = lineas.map(([nombre, clave, tipo]) => {
+        const n = Number(a[clave]) || 0;
+        const o = Number(b[clave]) || 0;
         const d = n - o;
-        const cls = d > 0 ? 'text-success' : (d < 0 ? 'text-danger' : 'text-muted');
+        const mejora = tipo === 'costo' ? d < 0 : d > 0;
+        const cls = tipo === 'info' || Math.abs(d) < 0.005
+            ? 'text-muted'
+            : (mejora ? 'text-success' : 'text-danger');
+        const fila = tipo === 'total' ? 'table-light fw-bold' : '';
         cacheRentabilidad.push([nombre, n.toFixed(2), o.toFixed(2), d.toFixed(2)]);
-        return `<tr>
+        return `<tr class="${fila}">
             <td class="fw-bold">${nombre}</td>
             <td class="text-end">${plata(n)}</td>
             <td class="text-end text-muted">${plata(o)}</td>
@@ -141,17 +180,17 @@ async function cargarRanking() {
     tbody.innerHTML = filaVacia(4, 'Cargando...');
     const data = await apiReportes(`/reportes/ranking_ventas?mes=${encodeURIComponent(mes)}&limit=50`);
     const lista = Array.isArray(data) ? data : [];
-    cacheRanking = [['#', 'Producto', 'Unidades', 'Recaudacion']];
+    cacheRanking = [['#', 'Producto', 'Cantidad', 'Unidad', 'Recaudacion']];
     if (!lista.length || data.error) {
         tbody.innerHTML = filaVacia(4, 'Sin ventas en ese mes.');
         return;
     }
     tbody.innerHTML = lista.map((p, i) => {
-        cacheRanking.push([i + 1, p.nombre, p.total_vendido, Number(p.recaudacion || 0).toFixed(2)]);
+        cacheRanking.push([i + 1, p.nombre, p.total_vendido, p.unidad_medida || '', Number(p.recaudacion || 0).toFixed(2)]);
         return `<tr>
             <td>${i + 1}</td>
-            <td class="fw-bold">${p.nombre || ''}</td>
-            <td class="text-end">${p.total_vendido}</td>
+            <td class="fw-bold">${escHtml(p.nombre)}</td>
+            <td class="text-end">${cantidadConUnidad(p.total_vendido, p.unidad_medida)}</td>
             <td class="text-end">${plata(p.recaudacion)}</td>
         </tr>`;
     }).join('');
@@ -174,8 +213,8 @@ async function cargarMix() {
         const pct = total > 0 ? ((imp / total) * 100).toFixed(1) : '0.0';
         cacheMix.push([r.metodo_pago, r.cantidad_transacciones, imp.toFixed(2), pct]);
         return `<tr>
-            <td class="fw-bold">${r.metodo_pago || ''}</td>
-            <td class="text-end">${r.cantidad_transacciones}</td>
+            <td class="fw-bold">${escHtml(r.metodo_pago)}</td>
+            <td class="text-end">${Number(r.cantidad_transacciones) || 0}</td>
             <td class="text-end">${plata(imp)}</td>
             <td class="text-end">${pct}%</td>
         </tr>`;
@@ -195,9 +234,9 @@ async function cargarClavos() {
     tbody.innerHTML = lista.map((p) => {
         cacheClavos.push([p.nombre, p.stock_estancado, p.dias_clavado]);
         return `<tr>
-            <td class="fw-bold">${p.nombre || ''}</td>
-            <td class="text-end">${p.stock_estancado}</td>
-            <td class="text-end">${p.dias_clavado}</td>
+            <td class="fw-bold">${escHtml(p.nombre)}</td>
+            <td class="text-end">${cantidadConUnidad(p.stock_estancado)}</td>
+            <td class="text-end">${Number(p.dias_clavado) || 0}</td>
         </tr>`;
     }).join('');
 }
@@ -434,21 +473,19 @@ async function reenviarZ(turnoId) {
     }
 }
 
+const CARGADORES_TAB = {
+    rentabilidad: cargarRentabilidad,
+    ranking: cargarRanking,
+    mix: cargarMix,
+    clavos: cargarClavos,
+    dias: cargarDias,
+    cierres: cargarCierres,
+    sobres: cargarSobres,
+};
+
 async function cargarReportes() {
-    try {
-        await Promise.all([
-            cargarRentabilidad(),
-            cargarRanking(),
-            cargarMix(),
-            cargarClavos(),
-            cargarDias(),
-            cargarCierres(),
-            cargarSobres(),
-        ]);
-    } catch (e) {
-        console.error(e);
-        Swal.fire('Reportes', 'No se pudieron cargar los datos.', 'error');
-    }
+    tabsCargadas.clear();
+    await cargarTab(tabActiva, true);
 }
 
 function exportarCsvRentabilidad() {
@@ -476,5 +513,6 @@ function exportarCsvSobres() {
 document.addEventListener('DOMContentLoaded', () => {
     const input = document.getElementById('inputMesReporte');
     if (input && !input.value) input.value = mesActualAR();
+    if (input) input.addEventListener('change', () => cargarReportes());
     cargarReportes();
 });
