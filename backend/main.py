@@ -29,11 +29,9 @@ from backend.mod_tesoreria.rutas_tesoreria import router as router_tesoreria
 from dotenv import load_dotenv
 load_dotenv()
 
-# 1. Le decimos a Python que averigüe la ruta exacta de la carpeta donde está este main.py
-BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-
-# 2. Armamos la ruta blindada sumando la carpeta y el archivo .db
-RUTA_DB = os.path.join(BASE_DIR, 'autoservicio_20dejunio.db')
+# Una sola base para todo el sistema. Antes se armaba acá backend/autoservicio_20dejunio.db,
+# un archivo vacío distinto del real, y estos parches nunca llegaban a la base de verdad.
+from backend.database import RUTA_DB
 
 # --- 1. MANTENIMIENTO: AUTO-PARCHES DE BASE DE DATOS ---
 def inicializar_base():
