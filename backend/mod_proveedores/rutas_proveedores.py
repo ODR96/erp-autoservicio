@@ -1447,7 +1447,42 @@ def _archivos_para_lector(fila) -> list:
     return out
 
 
-def _aplicar_parseo_ocr(cursor, fila, parsed: dict) -> dict:
+def _norm_item(valor: str) -> str:
+    texto = unicodedata.normalize("NFKD", str(valor or ""))
+    texto = "".join(c for c in texto if not unicodedata.combining(c))
+    return re.sub(r"[^A-Z0-9]", "", texto.upper())
+
+
+def _mismo_item_cargado(nuevo: dict, previo: dict) -> bool:
+    """La misma ficha, el mismo código, o el mismo texto si todavía no está en el catálogo."""
+    try:
+        if nuevo.get("producto_id") and previo.get("producto_id") and int(nuevo["producto_id"]) == int(previo["producto_id"]):
+            return True
+    except (TypeError, ValueError):
+        pass
+    cod_n = re.sub(r"\D", "", str(nuevo.get("codigo_ocr") or nuevo.get("codigo_barras") or ""))
+    cod_p = re.sub(r"\D", "", str(previo.get("codigo_ocr") or previo.get("codigo_barras") or ""))
+    if len(cod_n) >= 6 and cod_n == cod_p:
+        return True
+    if nuevo.get("producto_id") or previo.get("producto_id") or len(cod_n) >= 6 or len(cod_p) >= 6:
+        return False
+    nom_n = _norm_item(nuevo.get("nombre_ocr") or nuevo.get("nombre"))
+    nom_p = _norm_item(previo.get("nombre_ocr") or previo.get("nombre"))
+    return len(nom_n) >= 8 and nom_n == nom_p
+
+
+def _sin_los_que_ya_estan(previos: list, nuevos: list):
+    frescos = []
+    repetidos = 0
+    for item in nuevos:
+        if any(_mismo_item_cargado(item, previo) for previo in previos):
+            repetidos += 1
+        else:
+            frescos.append(item)
+    return frescos, repetidos
+
+
+def _aplicar_parseo_ocr(cursor, fila, parsed: dict, sumar: bool = False) -> dict:
     if parsed.get("mano"):
         return {"estado": "mano", "n_items": 0, "n_huerfanos": 0}
 
@@ -1488,7 +1523,11 @@ def _aplicar_parseo_ocr(cursor, fila, parsed: dict) -> dict:
             else:
                 ocr_items.append(_item_huerfano_ocr(linea))
 
-    nuevos = manuales + ocr_items
+    # sumar: la foto es otra hoja del mismo comprobante. Se queda lo que ya está en la grilla.
+    # Si no, la lectura reemplaza las líneas de OCR y solo se cuidan las que cargaste a mano.
+    base = items_prev if sumar else manuales
+    ocr_items, n_ya_estaban = _sin_los_que_ya_estan(base, ocr_items)
+    nuevos = (items_prev if sumar else manuales) + ocr_items
     cab_sets = ["items_json = ?", "updated_at = ?", "modo = ?"]
     cab_vals = [json.dumps(nuevos, ensure_ascii=False), _ahora_ar_dt(), "stock"]
 
@@ -1511,7 +1550,7 @@ def _aplicar_parseo_ocr(cursor, fila, parsed: dict) -> dict:
         except (TypeError, ValueError):
             pass
     cargos = parsed.get("cargos_pie")
-    if cargos is not None:
+    if cargos is not None and not (sumar and float(fila["cargos_extra"] or 0) > 0):
         try:
             cab_sets.append("cargos_extra = ?")
             cab_vals.append(float(cargos))
@@ -1532,6 +1571,8 @@ def _aplicar_parseo_ocr(cursor, fila, parsed: dict) -> dict:
         "motor": parsed.get("motor") or "openai",
         "n_avisos": sum(1 for it in ocr_items if it.get("aviso_ocr")),
         "avisos": avisos_factura,
+        "n_nuevos": len(ocr_items),
+        "n_ya_estaban": n_ya_estaban,
     }
 
 
@@ -1548,7 +1589,7 @@ def _mismo_comprobante(fila, parsed: dict) -> bool:
     return bool(guardado and nuevo and guardado == nuevo)
 
 
-def _guardar_parseo_ocr(borrador_id: int, parsed: dict) -> dict:
+def _guardar_parseo_ocr(borrador_id: int, parsed: dict, sumar: bool = False) -> dict:
     """Aplica una lectura que ya se hizo, sin volver a llamar a Gemini."""
     conexion = obtener_conexion()
     conexion.row_factory = sqlite3.Row
@@ -1559,7 +1600,7 @@ def _guardar_parseo_ocr(borrador_id: int, parsed: dict) -> dict:
             return {"estado": "error", "detalle": "Borrador no encontrado."}
         if parsed.get("estado") != "ok":
             return parsed
-        res = _aplicar_parseo_ocr(cursor, fila, parsed)
+        res = _aplicar_parseo_ocr(cursor, fila, parsed, sumar=sumar)
         conexion.commit()
         return res
     except Exception as e:
@@ -1645,13 +1686,13 @@ def borrador_desde_whatsapp(body: FotoWhatsappIn, request: Request):
             mime = "image/jpeg"
         parsed_previo = None
         unir = explicito
-        if reciente is not None:
-            lector = _lector_gemini()
-            if lector and (mime.startswith("image/") or mime == "application/pdf"):
-                parsed_previo = lector.leer_factura([{"mime": mime, "datos": raw}])
+        lector = _lector_gemini()
+        if lector and (reciente is not None or explicito) and (mime.startswith("image/") or mime == "application/pdf"):
+            parsed_previo = lector.leer_factura([{"mime": mime, "datos": raw}])
+            if reciente is not None and not explicito:
                 unir = _mismo_comprobante(reciente, parsed_previo)
-            if unir:
-                borrador_id = reciente["id"]
+        if reciente is not None and unir:
+            borrador_id = reciente["id"]
         separado = reciente is not None and not unir
 
         if borrador_id is None:
@@ -1681,8 +1722,8 @@ def borrador_desde_whatsapp(body: FotoWhatsappIn, request: Request):
         conexion.commit()
         ocr = {"estado": "omitido"}
         try:
-            if not unir and parsed_previo and parsed_previo.get("estado") == "ok":
-                ocr = _guardar_parseo_ocr(borrador_id, parsed_previo)
+            if parsed_previo and parsed_previo.get("estado") == "ok":
+                ocr = _guardar_parseo_ocr(borrador_id, parsed_previo, sumar=unir)
             else:
                 ocr = _ocr_borrador_completo(borrador_id)
         except Exception as e:

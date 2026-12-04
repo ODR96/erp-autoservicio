@@ -444,9 +444,13 @@ async function mandarFotoAlErp(message) {
         ? `Borrador #${id} en el ERP. 1 foto.`
         : `Borrador #${id}: ${n} fotos.`;
     if (ocr.estado === 'ok') {
-        txt += ` OCR: ${ocr.n_items || 0} ítems`;
-        if (ocr.n_huerfanos) txt += `, ${ocr.n_huerfanos} sin catálogo`;
-        txt += '.';
+        if (ocr.n_ya_estaban) {
+            txt += ` OCR: ${ocr.n_nuevos || 0} ítems nuevos. ${ocr.n_ya_estaban} ya estaban en la lista.`;
+        } else {
+            txt += ` OCR: ${ocr.n_items || 0} ítems`;
+            if (ocr.n_huerfanos) txt += `, ${ocr.n_huerfanos} sin catálogo`;
+            txt += '.';
+        }
     } else if (ocr.estado === 'mano') {
         txt += ' Parece manuscrita: cargá los ítems a mano.';
     } else if (ocr.estado === 'sin_clave') {
