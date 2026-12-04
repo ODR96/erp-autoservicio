@@ -8,6 +8,45 @@ const { Client, LocalAuth } = require('whatsapp-web.js');
 const qrcode = require('qrcode-terminal');
 const express = require('express');
 const http = require('http');
+const fs = require('fs');
+const path = require('path');
+
+// Python lee el .env del proyecto. PM2 no. Si el proceso se reinicia sin esas variables,
+// el bot manda otro token (o ninguno) y el ERP responde 401.
+function cargarEnvBot() {
+    const ruta = path.join(__dirname, '..', '.env');
+    let texto;
+    try {
+        texto = fs.readFileSync(ruta, 'utf8');
+    } catch (e) {
+        console.error('Bot sin .env del proyecto:', e.message);
+        return;
+    }
+    const claves = new Set([
+        'PUENTE_PORT', 'PUENTE_TOKEN', 'WHATSAPP_BRIDGE_TOKEN',
+        'ERP_INTERNAL_URL', 'WHATSAPP_FACTURA_CHATS', 'WWEBJS_AUTH',
+    ]);
+    const leidas = {};
+    for (const linea of texto.split(/\r?\n/)) {
+        const limpia = linea.trim();
+        if (!limpia || limpia.startsWith('#')) continue;
+        const eq = limpia.indexOf('=');
+        if (eq <= 0) continue;
+        const clave = limpia.slice(0, eq).trim();
+        if (!claves.has(clave)) continue;
+        let valor = limpia.slice(eq + 1).trim();
+        if ((valor.startsWith('"') && valor.endsWith('"')) || (valor.startsWith("'") && valor.endsWith("'"))) {
+            valor = valor.slice(1, -1);
+        }
+        if (valor) leidas[clave] = valor;
+    }
+    for (const [clave, valor] of Object.entries(leidas)) process.env[clave] = valor;
+    console.log(
+        `Entorno del bot: token=${(leidas.PUENTE_TOKEN || leidas.WHATSAPP_BRIDGE_TOKEN) ? 'SI' : 'NO'} ` +
+        `chats=${leidas.WHATSAPP_FACTURA_CHATS ? 'SI' : 'NO'}`
+    );
+}
+cargarEnvBot();
 
 const PUERTO = Number(process.env.PUENTE_PORT || 3000);
 const TOKEN = (process.env.PUENTE_TOKEN || process.env.WHATSAPP_BRIDGE_TOKEN || '').trim();
@@ -21,8 +60,11 @@ const app = express();
 app.use(express.json());
 
 let listo = false;
+let pidioQr = false;
+let fallasEnvio = 0;
 const gruposVistos = new Map();
 const CONTROL_MS = 10 * 60 * 1000;
+const ARRANQUE_MS = 5 * 60 * 1000;
 const FALLAS_PARA_SALIR = 2;
 let fallasSeguidas = 0;
 let controlTimer = null;
@@ -51,6 +93,10 @@ async function estadoConTimeout() {
 function empezarControl() {
     if (controlTimer) return;
     controlTimer = setInterval(async () => {
+        if (!listo && pidioQr) {
+            fallasSeguidas = 0;
+            return;
+        }
         try {
             const estado = await estadoConTimeout();
             if (estado === 'CONNECTED') {
@@ -74,6 +120,7 @@ const client = new Client({
 });
 
 client.on('qr', (qr) => {
+    pidioQr = true;
     console.log('\n=========================================');
     console.log('¡ATENCIÓN! ESCANEÁ ESTE QR CON TU WHATSAPP');
     console.log('=========================================\n');
@@ -82,7 +129,9 @@ client.on('qr', (qr) => {
 
 client.on('ready', () => {
     listo = true;
+    pidioQr = false;
     fallasSeguidas = 0;
+    fallasEnvio = 0;
     console.log('BOT CONECTADO EXITOSAMENTE A WHATSAPP');
     empezarControl();
 });
@@ -241,11 +290,44 @@ async function bajarMediaViaPagina(message) {
             });
         }
         if (!msg) throw new Error('mensaje no está en Store');
-        if (!window.WWebJS || typeof window.WWebJS.downloadBuffer !== 'function') {
-            throw new Error('WWebJS.downloadBuffer no disponible');
+        // Misma descarga que usa whatsapp-web.js 1.34.x, pero con un objeto de seguimiento (QPL) que acepta
+        // cualquier método que WhatsApp Web le pida, y con el error completo si falla.
+        const dm = window.require ? window.require('WAWebDownloadManager') : null;
+        if (!dm || !dm.downloadManager || typeof dm.downloadManager.downloadAndMaybeDecrypt !== 'function') {
+            throw new Error('WAWebDownloadManager no disponible');
         }
-        const decrypted = await window.WWebJS.downloadBuffer(msg);
-        if (!decrypted) throw new Error('downloadBuffer vacío');
+        const qpl = new Proxy({}, { get: (_t, k) => (k === 'then' ? undefined : () => qpl) });
+        let decrypted;
+        try {
+            decrypted = await dm.downloadManager.downloadAndMaybeDecrypt({
+                directPath: msg.directPath,
+                encFilehash: msg.encFilehash,
+                filehash: msg.filehash,
+                mediaKey: msg.mediaKey,
+                mediaKeyTimestamp: msg.mediaKeyTimestamp,
+                type: msg.type,
+                // WhatsApp Web valida el tipo del archivo contra el tipo de medio: sin esto llega como
+                // application/octet-stream y rechaza las imágenes (los documentos lo aceptan).
+                mimetype: msg.mimetype,
+                mimeType: msg.mimetype,
+                signal: new AbortController().signal,
+                downloadQpl: qpl
+            });
+        } catch (e) {
+            const detalle = {
+                tipo: typeof e,
+                nombre: e && e.name,
+                mensaje: e && e.message,
+                status: e && e.status,
+                mediaType: e && e.mediaType,
+                mimeType: e && e.mimeType,
+                claves: (e && typeof e === 'object') ? Object.getOwnPropertyNames(e).slice(0, 12) : [],
+                texto: String(e).slice(0, 200),
+                pila: (e && e.stack) ? String(e.stack).slice(0, 300) : ''
+            };
+            throw new Error('descarga interna: ' + JSON.stringify(detalle));
+        }
+        if (!decrypted) throw new Error('descarga interna vacía');
         const bytes = decrypted instanceof ArrayBuffer ? new Uint8Array(decrypted) : new Uint8Array(decrypted);
         let binary = '';
         const chunk = 0x8000;
@@ -260,6 +342,41 @@ async function bajarMediaViaPagina(message) {
     }, payload);
 }
 
+// Solo diagnóstico: cuando no se puede bajar la foto, deja en el log en qué estado quedó el mensaje
+// dentro de WhatsApp Web (tipo, etapa de la descarga, claves). No cambia lo que hace el bot.
+async function diagnosticarMedia(message) {
+    try {
+        const page = client.pupPage;
+        if (!page) return;
+        const serial = serialIdMensaje(message.id);
+        const info = await page.evaluate(async (serialized) => {
+            const collections = window.require ? window.require('WAWebCollections') : null;
+            const Msg = (window.Store && window.Store.Msg) || (collections && collections.Msg);
+            const out = { hayMsg: !!Msg, hayWWebJS: !!window.WWebJS };
+            if (window.WWebJS) out.wwebjsFns = Object.keys(window.WWebJS).filter((k) => /download|media/i.test(k));
+            if (window.Store) out.storeMedia = Object.keys(window.Store).filter((k) => /download|media/i.test(k));
+            if (Msg) {
+                let m = null;
+                try { m = Msg.get(serialized); } catch (e) { /* */ }
+                out.enStore = !!m;
+                if (m) {
+                    out.tipo = m.type;
+                    out.mimetype = m.mimetype;
+                    out.tamano = m.size;
+                    out.mediaStage = m.mediaData && m.mediaData.mediaStage;
+                    out.tieneDirectPath = !!m.directPath;
+                    out.tieneMediaKey = !!m.mediaKey;
+                    out.esViewOnce = !!m.isViewOnce;
+                }
+            }
+            return out;
+        }, serial);
+        console.log('Diag media:', JSON.stringify(info));
+    } catch (e) {
+        console.error('Diag media falló:', (e && e.message) ? e.message : e);
+    }
+}
+
 async function bajarMedia(message) {
     parcheIdWhatsapp(message);
     console.log(`msg.id serial=${serialIdMensaje(message.id) || '-'} $1=${(message.id && message.id.$1) || '-'} remote=${(message.id && message.id.remote) || '-'}`);
@@ -272,6 +389,7 @@ async function bajarMedia(message) {
                 console.log(`Foto bajada mime=${media.mimetype || '-'} bytes_b64=${String(media.data).length}`);
                 return media;
             }
+            console.log(`downloadMedia vacío (intento ${i}) type=${message.type || '-'}`);
             ultimo = new Error('downloadMedia vacío');
         } catch (e) {
             ultimo = e;
@@ -290,6 +408,7 @@ async function bajarMedia(message) {
         console.error('Store interno:', (e && e.message) ? e.message : e);
         ultimo = e;
     }
+    await diagnosticarMedia(message);
     throw ultimo || new Error('No se pudo bajar la foto de WhatsApp');
 }
 
@@ -336,6 +455,9 @@ async function mandarFotoAlErp(message) {
         txt += ' Hay ítems cargados a mano; no pisé la grilla.';
     }
     txt += ' No se tocó el stock.';
+    if (json.separado && json.borrador_anterior) {
+        txt += ` Es otro comprobante, quedó en este borrador. Si era otra hoja del #${json.borrador_anterior}, reenviá la foto con #${json.borrador_anterior} en el texto.`;
+    }
     await message.reply(txt);
     console.log(`Foto factura → borrador #${id} (${n} fotos) ocr=${ocr.estado || '-'} chat=${chatId}`);
 }
@@ -389,14 +511,25 @@ app.post('/enviar', exigirToken, (req, res) => {
     }
     res.status(202).send({ status: 'Aceptado' });
     client.sendMessage(destino, mensaje)
-        .then(() => console.log(`Mensaje enviado a ${destino}`))
-        .catch((error) => console.error('Error enviando mensaje:', error));
+        .then(() => {
+            fallasEnvio = 0;
+            console.log(`Mensaje enviado a ${destino}`);
+        })
+        .catch((error) => {
+            fallasEnvio += 1;
+            console.error('Error enviando mensaje:', error);
+            if (fallasEnvio >= FALLAS_PARA_SALIR) salir('no puede enviar');
+        });
 });
 
 client.initialize().catch((e) => {
     console.error('No arrancó WhatsApp:', (e && e.message) || e);
     salir('initialize');
 });
+setTimeout(() => {
+    if (!listo && !pidioQr) salir('llevaba 5 min sin conectar');
+}, ARRANQUE_MS);
+empezarControl();
 app.listen(PUERTO, '127.0.0.1', () => {
     console.log(`Puente API solo en 127.0.0.1:${PUERTO}`);
     console.log(`Fotos de factura → ${ERP_URL}/proveedores/borradores/desde_whatsapp`);

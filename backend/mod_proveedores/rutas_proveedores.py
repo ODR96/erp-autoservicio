@@ -1535,6 +1535,41 @@ def _aplicar_parseo_ocr(cursor, fila, parsed: dict) -> dict:
     }
 
 
+def _clave_numero_comprobante(numero: str) -> str:
+    return re.sub(r"\D", "", numero or "")
+
+
+def _mismo_comprobante(fila, parsed: dict) -> bool:
+    """Otra foto se suma solo si trae el mismo número. Si no, es otro comprobante."""
+    if not parsed or parsed.get("estado") != "ok" or parsed.get("mano"):
+        return False
+    guardado = _clave_numero_comprobante(fila["numero_factura"] if fila else "")
+    nuevo = _clave_numero_comprobante(parsed.get("numero_factura"))
+    return bool(guardado and nuevo and guardado == nuevo)
+
+
+def _guardar_parseo_ocr(borrador_id: int, parsed: dict) -> dict:
+    """Aplica una lectura que ya se hizo, sin volver a llamar a Gemini."""
+    conexion = obtener_conexion()
+    conexion.row_factory = sqlite3.Row
+    cursor = conexion.cursor()
+    try:
+        fila = _fila_borrador(cursor, borrador_id)
+        if not fila:
+            return {"estado": "error", "detalle": "Borrador no encontrado."}
+        if parsed.get("estado") != "ok":
+            return parsed
+        res = _aplicar_parseo_ocr(cursor, fila, parsed)
+        conexion.commit()
+        return res
+    except Exception as e:
+        conexion.rollback()
+        print(f"OCR borrador: {e}")
+        return {"estado": "error", "detalle": str(e)[:200]}
+    finally:
+        conexion.close()
+
+
 def _ocr_borrador_completo(borrador_id: int) -> dict:
     conexion = obtener_conexion()
     conexion.row_factory = sqlite3.Row
@@ -1589,19 +1624,35 @@ def borrador_desde_whatsapp(body: FotoWhatsappIn, request: Request):
             if fila:
                 borrador_id = candidato
 
-        if borrador_id is None:
+        # #id en el texto: el usuario dice que es otra hoja de ese borrador.
+        explicito = borrador_id is not None
+        reciente = None
+        if not explicito:
             corte = (datetime.now(ZONA_AR) - timedelta(seconds=VENTANA_WHATSAPP_SEG)).strftime("%Y-%m-%d %H:%M:%S")
             cursor.execute(
                 """
-                SELECT id FROM compras_borradores
+                SELECT * FROM compras_borradores
                 WHERE estado = 'BORRADOR' AND origen = 'WHATSAPP' AND origen_chat = ? AND updated_at >= ?
                 ORDER BY id DESC LIMIT 1
                 """,
                 (chat, corte),
             )
-            fila = cursor.fetchone()
-            if fila:
-                borrador_id = fila["id"]
+            reciente = cursor.fetchone()
+
+        # Dos comprobantes distintos no se leen juntos: Gemini devolvería uno solo y la otra foto queda muda.
+        mime = (body.mime or "image/jpeg").split(";")[0].strip().lower()
+        if mime == "image/jpg":
+            mime = "image/jpeg"
+        parsed_previo = None
+        unir = explicito
+        if reciente is not None:
+            lector = _lector_gemini()
+            if lector and (mime.startswith("image/") or mime == "application/pdf"):
+                parsed_previo = lector.leer_factura([{"mime": mime, "datos": raw}])
+                unir = _mismo_comprobante(reciente, parsed_previo)
+            if unir:
+                borrador_id = reciente["id"]
+        separado = reciente is not None and not unir
 
         if borrador_id is None:
             borrador_id = _insertar_borrador(
@@ -1630,7 +1681,10 @@ def borrador_desde_whatsapp(body: FotoWhatsappIn, request: Request):
         conexion.commit()
         ocr = {"estado": "omitido"}
         try:
-            ocr = _ocr_borrador_completo(borrador_id)
+            if not unir and parsed_previo and parsed_previo.get("estado") == "ok":
+                ocr = _guardar_parseo_ocr(borrador_id, parsed_previo)
+            else:
+                ocr = _ocr_borrador_completo(borrador_id)
         except Exception as e:
             print(f"OCR post-WhatsApp: {e}")
             ocr = {"estado": "error", "detalle": str(e)[:200]}
@@ -1649,6 +1703,8 @@ def borrador_desde_whatsapp(body: FotoWhatsappIn, request: Request):
             "foto": meta,
             "n_fotos": n_fotos,
             "ocr": ocr,
+            "separado": separado,
+            "borrador_anterior": reciente["id"] if separado else None,
         }
     except HTTPException:
         conexion.rollback()
