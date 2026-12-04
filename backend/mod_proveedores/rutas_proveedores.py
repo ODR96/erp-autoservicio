@@ -10,6 +10,7 @@ import json
 import uuid
 import base64
 import hmac
+import shutil
 import unicodedata
 import urllib.request
 import urllib.error
@@ -1543,14 +1544,24 @@ def _aplicar_parseo_ocr(cursor, fila, parsed: dict, sumar: bool = False) -> dict
         cab_sets.append("fecha_papel = ?")
         cab_vals.append(fecha)
     total_papel = parsed.get("total_papel")
-    if total_papel is not None and fila["total_papel"] is None:
-        try:
-            cab_sets.append("total_papel = ?")
-            cab_vals.append(float(total_papel))
-        except (TypeError, ValueError):
-            pass
+    nuevo_total = None
+    try:
+        if total_papel is not None:
+            nuevo_total = float(total_papel)
+    except (TypeError, ValueError):
+        nuevo_total = None
+    actual_total = fila["total_papel"]
+    try:
+        actual_total = float(actual_total) if actual_total is not None else None
+    except (TypeError, ValueError):
+        actual_total = None
+    # Otra hoja del mismo número: el cierre es el total más grande, no el de la primera foto.
+    sube_total = nuevo_total is not None and (actual_total is None or (sumar and nuevo_total > actual_total + 0.009))
+    if sube_total:
+        cab_sets.append("total_papel = ?")
+        cab_vals.append(nuevo_total)
     cargos = parsed.get("cargos_pie")
-    if cargos is not None and not (sumar and float(fila["cargos_extra"] or 0) > 0):
+    if cargos is not None and (sube_total or not (sumar and float(fila["cargos_extra"] or 0) > 0)):
         try:
             cab_sets.append("cargos_extra = ?")
             cab_vals.append(float(cargos))
@@ -1611,18 +1622,132 @@ def _guardar_parseo_ocr(borrador_id: int, parsed: dict, sumar: bool = False) -> 
         conexion.close()
 
 
+def _pares_foto_archivo(fila) -> list:
+    """Cada foto legible, en el orden en que se adjuntó, con sus bytes."""
+    out = []
+    for foto in _parse_json_list(fila["fotos_json"]):
+        mime = (foto.get("mime") or "image/jpeg").split(";")[0].strip().lower()
+        if mime == "image/jpg":
+            mime = "image/jpeg"
+        if not (mime.startswith("image/") or mime == "application/pdf"):
+            continue
+        ruta = _ruta_archivo_foto(fila["id"], foto)
+        if not os.path.isfile(ruta):
+            continue
+        with open(ruta, "rb") as fh:
+            raw = fh.read()
+        if not raw or len(raw) > MAX_FOTO_BYTES:
+            continue
+        out.append((foto, {"mime": mime, "datos": raw}))
+    return out
+
+
 def _lecturas_de_cada_foto(fila, cursor) -> list:
-    """Una lectura por foto. Juntas, Gemini se queda con un solo comprobante."""
+    """(lectura, foto) por cada foto. Juntas, Gemini se queda con un solo comprobante."""
     lector = _lector_gemini()
     if lector:
-        archivos = _archivos_para_lector(fila)
-        if not archivos:
-            return [{"estado": "sin_imagen"}]
-        return [lector.leer_factura([archivo]) for archivo in archivos]
+        pares = _pares_foto_archivo(fila)
+        if not pares:
+            return [({"estado": "sin_imagen"}, None)]
+        return [(lector.leer_factura([archivo]), foto) for foto, archivo in pares]
     imagenes = _fotos_a_imagenes_ocr(cursor, fila)
     if not imagenes:
-        return [{"estado": "sin_imagen"}]
-    return [_llamar_ocr_openai([imagen]) for imagen in imagenes]
+        return [({"estado": "sin_imagen"}, None)]
+    return [(_llamar_ocr_openai([imagen]), None) for imagen in imagenes]
+
+
+def _grupos_por_numero(lecturas: list) -> list:
+    """Fotos con otro número de factura van a otro grupo. Sin número se quedan en el primero."""
+    grupos = []
+    indice = {}
+    for parsed, foto in lecturas:
+        clave = ""
+        if parsed.get("estado") == "ok" and not parsed.get("mano"):
+            clave = _clave_numero_comprobante(parsed.get("numero_factura"))
+        if not clave:
+            if not grupos:
+                grupos.append({"clave": "", "items": []})
+            grupos[0]["items"].append((parsed, foto))
+            continue
+        if clave not in indice:
+            indice[clave] = len(grupos)
+            grupos.append({"clave": clave, "items": []})
+        grupos[indice[clave]]["items"].append((parsed, foto))
+    return grupos
+
+
+def _mover_fotos_a(cursor, origen_id: int, fotos: list, destino_id: int):
+    origen = _fila_borrador(cursor, origen_id)
+    if not origen:
+        return
+    quedan = [f for f in _parse_json_list(origen["fotos_json"]) if f.get("id") not in {x.get("id") for x in fotos}]
+    os.makedirs(_dir_fotos(destino_id), exist_ok=True)
+    for foto in fotos:
+        src = _ruta_archivo_foto(origen_id, foto)
+        if os.path.isfile(src):
+            shutil.move(src, os.path.join(_dir_fotos(destino_id), os.path.basename(src)))
+    ahora = _ahora_ar_dt()
+    cursor.execute(
+        "UPDATE compras_borradores SET fotos_json = ?, updated_at = ? WHERE id = ?",
+        (json.dumps(quedan, ensure_ascii=False), ahora, origen_id),
+    )
+    cursor.execute(
+        "UPDATE compras_borradores SET fotos_json = ?, updated_at = ? WHERE id = ?",
+        (json.dumps(fotos, ensure_ascii=False), ahora, destino_id),
+    )
+
+
+def _aplicar_grupo(cursor, borrador_id: int, items: list) -> dict:
+    aplicado = None
+    nuevos = 0
+    ya = 0
+    avisos = []
+    mano = None
+    errores = []
+    for parsed, _foto in items:
+        if parsed.get("estado") == "sin_clave":
+            return parsed
+        if parsed.get("mano"):
+            mano = parsed
+            continue
+        if parsed.get("estado") != "ok":
+            errores.append(parsed)
+            continue
+        fila = _fila_borrador(cursor, borrador_id)
+        if not fila:
+            return {"estado": "error", "detalle": "Borrador no encontrado."}
+        res = _aplicar_parseo_ocr(cursor, fila, parsed, sumar=aplicado is not None)
+        nuevos += res.get("n_nuevos") or 0
+        ya += res.get("n_ya_estaban") or 0
+        avisos.extend(res.get("avisos") or [])
+        aplicado = res
+    if aplicado is None:
+        if mano:
+            return mano
+        return errores[0] if errores else {"estado": "sin_imagen"}
+    aplicado["n_nuevos"] = nuevos
+    aplicado["n_ya_estaban"] = ya
+    aplicado["avisos"] = avisos
+    return aplicado
+
+
+def _borrador_whatsapp_por_numero(cursor, chat: str, numero: str):
+    clave = _clave_numero_comprobante(numero)
+    if not clave:
+        return None
+    corte = (datetime.now(ZONA_AR) - timedelta(seconds=VENTANA_WHATSAPP_SEG)).strftime("%Y-%m-%d %H:%M:%S")
+    cursor.execute(
+        """
+        SELECT * FROM compras_borradores
+        WHERE estado = 'BORRADOR' AND origen = 'WHATSAPP' AND origen_chat = ? AND updated_at >= ?
+        ORDER BY id DESC
+        """,
+        (chat, corte),
+    )
+    for fila in cursor.fetchall():
+        if _clave_numero_comprobante(fila["numero_factura"]) == clave:
+            return fila
+    return None
 
 
 def _ocr_borrador_completo(borrador_id: int) -> dict:
@@ -1635,51 +1760,45 @@ def _ocr_borrador_completo(borrador_id: int) -> dict:
         if not fila:
             return {"estado": "error", "detalle": "Borrador no encontrado."}
         lecturas = _lecturas_de_cada_foto(fila, cursor)
+        origen = fila["origen"]
+        chat = fila["origen_chat"] or ""
+        proveedor_id = fila["proveedor_id"]
     except Exception as e:
         print(f"OCR borrador: {e}")
         return {"estado": "error", "detalle": str(e)[:200]}
     finally:
         conexion.close()
 
-    if len(lecturas) == 1 and lecturas[0].get("estado") in ("sin_clave", "sin_imagen", "error"):
-        return lecturas[0]
+    if len(lecturas) == 1 and lecturas[0][0].get("estado") in ("sin_clave", "sin_imagen", "error"):
+        return lecturas[0][0]
 
     conexion = obtener_conexion()
     conexion.row_factory = sqlite3.Row
     cursor = conexion.cursor()
     try:
-        aplicado = None
-        mano = None
-        errores = []
-        nuevos = 0
-        ya = 0
-        avisos = []
-        for parsed in lecturas:
-            if parsed.get("estado") == "sin_clave":
-                return parsed
-            if parsed.get("mano"):
-                mano = parsed
-                continue
-            if parsed.get("estado") != "ok":
-                errores.append(parsed)
-                continue
-            fila = _fila_borrador(cursor, borrador_id)
-            if not fila:
-                return {"estado": "error", "detalle": "Borrador no encontrado."}
-            res = _aplicar_parseo_ocr(cursor, fila, parsed, sumar=aplicado is not None)
-            nuevos += res.get("n_nuevos") or 0
-            ya += res.get("n_ya_estaban") or 0
-            avisos.extend(res.get("avisos") or [])
-            aplicado = res
-        if aplicado is None:
-            if mano:
-                return mano
-            return errores[0] if errores else {"estado": "sin_imagen"}
-        if len(lecturas) > 1:
-            avisos.append("Cada foto se leyó sola. Si eran dos comprobantes, el total de arriba es el de la primera.")
-        aplicado["n_nuevos"] = nuevos
-        aplicado["n_ya_estaban"] = ya
+        grupos = _grupos_por_numero(lecturas)
+        if any(item[0].get("estado") == "sin_clave" for grupo in grupos for item in grupo["items"]):
+            return {"estado": "sin_clave"}
+        aplicado = _aplicar_grupo(cursor, borrador_id, grupos[0]["items"])
+        if aplicado.get("estado") not in ("ok", "mano", "omitido_edicion"):
+            return aplicado
+        avisos = list(aplicado.get("avisos") or [])
+        for grupo in grupos[1:]:
+            fotos = [foto for _parsed, foto in grupo["items"] if foto]
+            numero = ""
+            for parsed, _foto in grupo["items"]:
+                numero = _numero_factura_externo(parsed.get("numero_factura")) or numero
+            nuevo_id = _insertar_borrador(
+                cursor, origen or "MANUAL", 1, origen_chat=chat, proveedor_id=proveedor_id, numero_factura=numero,
+            )
+            if fotos:
+                _mover_fotos_a(cursor, borrador_id, fotos, nuevo_id)
+            extra = _aplicar_grupo(cursor, nuevo_id, grupo["items"])
+            avisos.append(f"La factura {numero or grupo['clave']} pasó al borrador #{nuevo_id}.")
+            if extra.get("estado") == "ok":
+                aplicado["n_items"] = (aplicado.get("n_items") or 0)
         aplicado["avisos"] = avisos
+        aplicado["n_borradores"] = len(grupos)
         conexion.commit()
         return aplicado
     except Exception as e:
@@ -1719,33 +1838,41 @@ def borrador_desde_whatsapp(body: FotoWhatsappIn, request: Request):
 
         # #id en el texto: el usuario dice que es otra hoja de ese borrador.
         explicito = borrador_id is not None
-        reciente = None
-        if not explicito:
+        mime = (body.mime or "image/jpeg").split(";")[0].strip().lower()
+        if mime == "image/jpg":
+            mime = "image/jpeg"
+        # Se lee esta foto sola, antes de elegir borrador. Si no, dos fotos juntas
+        # caen en el mismo aunque sean dos facturas.
+        parsed_previo = None
+        lector = _lector_gemini()
+        if lector and (mime.startswith("image/") or mime == "application/pdf"):
+            parsed_previo = lector.leer_factura([{"mime": mime, "datos": raw}])
+        numero_leido = _numero_factura_externo((parsed_previo or {}).get("numero_factura") or body.numero_factura)
+
+        # La otra foto puede estar entrando al mismo tiempo: una sola escribe a la vez.
+        conexion.commit()
+        cursor.execute("BEGIN IMMEDIATE")
+        unir = explicito
+        anterior = None
+        if not explicito and numero_leido:
+            mismo = _borrador_whatsapp_por_numero(cursor, chat, numero_leido)
+            if mismo:
+                borrador_id = mismo["id"]
+                unir = True
+        if not explicito and not unir:
             corte = (datetime.now(ZONA_AR) - timedelta(seconds=VENTANA_WHATSAPP_SEG)).strftime("%Y-%m-%d %H:%M:%S")
             cursor.execute(
                 """
-                SELECT * FROM compras_borradores
+                SELECT id FROM compras_borradores
                 WHERE estado = 'BORRADOR' AND origen = 'WHATSAPP' AND origen_chat = ? AND updated_at >= ?
                 ORDER BY id DESC LIMIT 1
                 """,
                 (chat, corte),
             )
-            reciente = cursor.fetchone()
-
-        # Dos comprobantes distintos no se leen juntos: Gemini devolvería uno solo y la otra foto queda muda.
-        mime = (body.mime or "image/jpeg").split(";")[0].strip().lower()
-        if mime == "image/jpg":
-            mime = "image/jpeg"
-        parsed_previo = None
-        unir = explicito
-        lector = _lector_gemini()
-        if lector and (reciente is not None or explicito) and (mime.startswith("image/") or mime == "application/pdf"):
-            parsed_previo = lector.leer_factura([{"mime": mime, "datos": raw}])
-            if reciente is not None and not explicito:
-                unir = _mismo_comprobante(reciente, parsed_previo)
-        if reciente is not None and unir:
-            borrador_id = reciente["id"]
-        separado = reciente is not None and not unir
+            otro = cursor.fetchone()
+            if otro:
+                anterior = otro["id"]
+        separado = anterior is not None
 
         if borrador_id is None:
             borrador_id = _insertar_borrador(
@@ -1755,7 +1882,7 @@ def borrador_desde_whatsapp(body: FotoWhatsappIn, request: Request):
                 origen_chat=chat,
                 caption=caption,
                 proveedor_id=body.proveedor_id,
-                numero_factura=_numero_factura_externo(body.numero_factura),
+                numero_factura=numero_leido,
             )
 
         meta = _adjuntar_bytes(
@@ -1771,16 +1898,20 @@ def borrador_desde_whatsapp(body: FotoWhatsappIn, request: Request):
                 "UPDATE compras_borradores SET caption = ?, updated_at = ? WHERE id = ?",
                 (caption, _ahora_ar_dt(), borrador_id),
             )
-        conexion.commit()
         ocr = {"estado": "omitido"}
-        try:
-            if parsed_previo and parsed_previo.get("estado") == "ok":
-                ocr = _guardar_parseo_ocr(borrador_id, parsed_previo, sumar=unir)
-            else:
+        leer_despues = True
+        if parsed_previo and parsed_previo.get("estado") == "ok":
+            fila_ocr = _fila_borrador(cursor, borrador_id)
+            if fila_ocr:
+                ocr = _aplicar_parseo_ocr(cursor, fila_ocr, parsed_previo, sumar=unir)
+                leer_despues = False
+        conexion.commit()
+        if leer_despues:
+            try:
                 ocr = _ocr_borrador_completo(borrador_id)
-        except Exception as e:
-            print(f"OCR post-WhatsApp: {e}")
-            ocr = {"estado": "error", "detalle": str(e)[:200]}
+            except Exception as e:
+                print(f"OCR post-WhatsApp: {e}")
+                ocr = {"estado": "error", "detalle": str(e)[:200]}
         fila = _fila_borrador(cursor, borrador_id)
         if fila is None:
             conexion2 = obtener_conexion()
@@ -1797,7 +1928,7 @@ def borrador_desde_whatsapp(body: FotoWhatsappIn, request: Request):
             "n_fotos": n_fotos,
             "ocr": ocr,
             "separado": separado,
-            "borrador_anterior": reciente["id"] if separado else None,
+            "borrador_anterior": anterior if separado else None,
         }
     except HTTPException:
         conexion.rollback()
