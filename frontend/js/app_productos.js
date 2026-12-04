@@ -21,6 +21,35 @@ function alicuotaFicha(iva) {
     return tasa;
 }
 
+function esKgProd(unidad) {
+    return String(unidad || '').toLowerCase().includes('kg');
+}
+
+function plataProd(n) {
+    const x = Number(n);
+    if (!Number.isFinite(x)) return 0;
+    const signo = x < 0 ? -1 : 1;
+    return signo * Math.round((Math.abs(x) + 1e-8) * 100) / 100;
+}
+
+function pesoProd(n) {
+    const x = Number(n);
+    if (!Number.isFinite(x)) return 0;
+    const signo = x < 0 ? -1 : 1;
+    return signo * Math.round((Math.abs(x) + 1e-8) * 1000) / 1000;
+}
+
+function fmtCantProd(n, unidad) {
+    const x = pesoProd(n);
+    if (esKgProd(unidad)) return x.toFixed(3);
+    if (Math.abs(x - Math.round(x)) < 0.0005) return String(Math.round(x));
+    return x.toFixed(3).replace(/0+$/, '').replace(/\.$/, '');
+}
+
+function fmtPlataProd(n) {
+    return plataProd(n).toLocaleString('es-AR', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+}
+
 function costoConIvaLista(p) {
     const neto = Number(p && p.costo_sin_iva) || 0;
     return neto * (1 + alicuotaFicha(p && p.porcentaje_iva) / 100);
@@ -141,7 +170,7 @@ function dibujarTablaCatalogo(listaProductos, estadoSeleccionado) {
 
     listaProductos.forEach(p => {
         let htmlPromo = p.cant_promo
-            ? `<div class="text-success small mt-1 lh-1"><i class="bi bi-tags-fill"></i> ${Number(p.cant_promo) <= 1 ? 'Oferta' : `Llevando ${p.cant_promo}`}: $${p.precio_promo} c/u</div>`
+            ? `<div class="text-success small mt-1 lh-1"><i class="bi bi-tags-fill"></i> ${Number(p.cant_promo) <= 1 ? 'Oferta' : `Llevando ${fmtCantProd(p.cant_promo, p.unidad_medida)}`}: $${fmtPlataProd(p.precio_promo)} c/u</div>`
             : '';
         if (Number(p.packs_vigentes) > 0) htmlPromo += '<div class="text-primary small mt-1 lh-1"><i class="bi bi-box2-heart"></i> Pack vigente</div>';
         
@@ -149,7 +178,7 @@ function dibujarTablaCatalogo(listaProductos, estadoSeleccionado) {
         let minimo = p.stock_minimo_alerta || 0;
         
         let badgeClase = stock <= 0 ? 'bg-danger' : (stock <= minimo ? 'bg-warning text-dark' : 'bg-success');
-        let textoStock = `${stock} ${p.unidad_medida === 'Unidad' ? 'un' : p.unidad_medida}`;
+        let textoStock = `${fmtCantProd(stock, p.unidad_medida)} ${p.unidad_medida === 'Unidad' ? 'un' : p.unidad_medida}`;
         let htmlLotes = p.cantidad_lotes > 1 ? `<div class="small text-muted mt-1 lh-1"><i class="bi bi-layers"></i> ${p.cantidad_lotes} Lotes</div>` : '';
         
         if (p.es_combo > 0) {
@@ -933,7 +962,7 @@ async function abrirEditarProducto(id, pestana = 'precios') {
 
         document.getElementById('selectUnidadMedida').value = p.unidad_medida || 'Unidad';
         document.getElementById('inputUnidadesBulto').value = p.unidades_por_bulto || 1;
-        document.getElementById('inputCosto').value = p.costo_sin_iva;
+        document.getElementById('inputCosto').value = plataProd(p.costo_sin_iva).toFixed(2);
 
         let ivaLimpio = p.porcentaje_iva;
         if (ivaLimpio === null || ivaLimpio === undefined || ivaLimpio === "") ivaLimpio = 21; 
@@ -952,7 +981,7 @@ async function abrirEditarProducto(id, pestana = 'precios') {
             campoIva.value = ivaFinal.toFixed(2); 
         }
 
-        document.getElementById('inputPrecioVenta').value = p.precio_venta_final;
+        document.getElementById('inputPrecioVenta').value = plataProd(p.precio_venta_final).toFixed(2);
 
         let costoConIva = p.costo_sin_iva * (1 + (ivaFinal / 100));
         
@@ -1010,7 +1039,7 @@ async function abrirEditarProducto(id, pestana = 'precios') {
                         <td class="align-middle">${l.lote || 'S/N'}</td>
                         <td class="align-middle">${l.ingreso}</td>
                         <td class="align-middle"><b>${l.vence}</b> ${cartelVenc}</td>
-                        <td class="align-middle fs-6"><strong>${l.stock}</strong></td>
+                        <td class="align-middle fs-6"><strong>${fmtCantProd(l.stock, p.unidad_medida)}</strong></td>
                         <td class="align-middle">$${l.costo.toFixed(2)}</td>
                         <td class="align-middle">${botonesAccionLote}</td>
                     </tr>`;
@@ -1047,7 +1076,7 @@ async function abrirEditarProducto(id, pestana = 'precios') {
                     tbHist.innerHTML += `<tr>
                         <td class="text-muted">${htmlTxt(m.fecha_hora)}</td>
                         <td class="fw-bold">${htmlTxt(m.tipo_movimiento)} ${detalle}</td>
-                        <td class="fw-bold ${color}">${signo}${m.cantidad}</td>
+                        <td class="fw-bold ${color}">${signo}${fmtCantProd(m.cantidad, p.unidad_medida)}</td>
                         <td class="small"><i class="bi bi-person-fill"></i> ${htmlTxt(m.responsable || 'Sistema')}</td>
                     </tr>`;
                 });
@@ -1081,9 +1110,9 @@ async function guardarProductoCompleto() {
         nombre: document.getElementById('inputNombre').value, 
         categoria_id: isNaN(catId) ? 1 : catId, 
         proveedor_habitual_id: isNaN(provId) ? 0 : provId, 
-        costo_sin_iva: parseFloat(document.getElementById('inputCosto').value) || 0, 
+        costo_sin_iva: plataProd(document.getElementById('inputCosto').value), 
         porcentaje_iva: parseFloat(document.getElementById('inputIva').value) || 0,
-        precio_venta_final: parseFloat(document.getElementById('inputPrecioVenta').value) || 0, 
+        precio_venta_final: plataProd(document.getElementById('inputPrecioVenta').value), 
         stock_minimo_alerta: alertaStock,
         controla_stock: document.getElementById('chkControlaStock') ? document.getElementById('chkControlaStock').checked : true, 
         dias_alerta_vencimiento: diasAlerta, 
@@ -1091,10 +1120,10 @@ async function guardarProductoCompleto() {
         unidades_por_bulto: parseInt(document.getElementById('inputUnidadesBulto').value) || 1,
         componentes_combo: componentesComboActual,
         reglas_mayoristas: reglasMayoristas,
-        cantidad_inicial: productoEditandoId === null ? (parseFloat(document.getElementById('inputCantLote').value) || 0) : 0,
+        cantidad_inicial: productoEditandoId === null ? pesoProd(document.getElementById('inputCantLote').value) : 0,
         numero_lote_proveedor: productoEditandoId === null ? (nombreLoteIngresado !== "" ? nombreLoteIngresado : "INICIAL") : "",
         fecha_vencimiento: productoEditandoId === null ? (document.getElementById('inputVencimiento').value || "2099-12-31") : "2099-12-31",
-        costo_real_ingreso: productoEditandoId === null ? (parseFloat(document.getElementById('inputCostoLote').value) || 0) : 0
+        costo_real_ingreso: productoEditandoId === null ? plataProd(document.getElementById('inputCostoLote').value) : 0
     };
     
     if(!p.nombre || p.precio_venta_final <= 0) return Swal.fire('Error', 'Faltan datos importantes.', 'warning');
@@ -1244,7 +1273,7 @@ async function abrirModalMerma(id, nombre) {
         lotesMermaActuales = prod.lotes;
         prod.lotes.forEach(l => {
             const costoTxt = (Number(l.costo) || 0).toLocaleString('es-AR', {minimumFractionDigits: 2});
-            selectLote.innerHTML += `<option value="${l.lote_id}">Lote: ${htmlTxt(l.lote || 'S/N')} - Disp: ${l.stock} (Costo $ ${costoTxt} · Venc: ${htmlTxt(l.vence)})</option>`;
+            selectLote.innerHTML += `<option value="${l.lote_id}">Lote: ${htmlTxt(l.lote || 'S/N')} - Disp: ${fmtCantProd(l.stock, prod.unidad_medida)} (Costo $ ${costoTxt} · Venc: ${htmlTxt(l.vence)})</option>`;
         });
 
         document.getElementById('mermaCantidad').value = "1";
@@ -1620,13 +1649,13 @@ async function corregirLoteUI(id, lote, vence, stock, costo) {
                 <div class="row g-2">
                     <div class="col-6">
                         <label class="form-label fw-bold small text-muted mb-1">Stock Disp.</label>
-                        <input id="swal-stock" type="number" class="form-control border-primary shadow-sm text-center fw-bold fs-5" value="${stock}">
+                        <input id="swal-stock" type="number" class="form-control border-primary shadow-sm text-center fw-bold fs-5" step="0.001" value="${fmtCantProd(stock, document.getElementById('selectUnidadMedida')?.value)}">
                     </div>
                     <div class="col-6">
                         <label class="form-label fw-bold small text-muted mb-1">Costo Real</label>
                         <div class="input-group shadow-sm">
                             <span class="input-group-text border-primary bg-primary text-white">$</span>
-                            <input id="swal-costo" type="number" class="form-control border-primary text-end fw-bold fs-5" value="${costo}">
+                            <input id="swal-costo" type="number" class="form-control border-primary text-end fw-bold fs-5" step="0.01" value="${plataProd(costo).toFixed(2)}">
                         </div>
                     </div>
                 </div>
@@ -1644,8 +1673,8 @@ async function corregirLoteUI(id, lote, vence, stock, costo) {
             return {
                 lote: document.getElementById('swal-lote').value,
                 vence: document.getElementById('swal-vence').value,
-                stock: parseFloat(document.getElementById('swal-stock').value),
-                costo: parseFloat(document.getElementById('swal-costo').value)
+                stock: pesoProd(document.getElementById('swal-stock').value),
+                costo: plataProd(document.getElementById('swal-costo').value)
             }
         }
     });

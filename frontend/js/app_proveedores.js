@@ -31,6 +31,26 @@ window.fetch = async function() {
     
     return respuesta;
 };
+
+function plataProv(n) {
+    const x = Number(n);
+    if (!Number.isFinite(x)) return 0;
+    const signo = x < 0 ? -1 : 1;
+    return signo * Math.round((Math.abs(x) + 1e-8) * 100) / 100;
+}
+
+function pesoProv(n) {
+    const x = Number(n);
+    if (!Number.isFinite(x)) return 0;
+    const signo = x < 0 ? -1 : 1;
+    return signo * Math.round((Math.abs(x) + 1e-8) * 1000) / 1000;
+}
+
+function fmtCantProv(n) {
+    const x = pesoProv(n);
+    if (Math.abs(x - Math.round(x)) < 0.0005) return String(Math.round(x));
+    return x.toFixed(3).replace(/0+$/, '').replace(/\.$/, '');
+}
 // ---------------------------------------
 // ---------------------------------------
 
@@ -655,9 +675,9 @@ function restaurarBorradorFactura() {
 }
 
 function totalCalculadoFactura() {
-    const extra = parseFloat(document.getElementById('inputCargosExtra')?.value) || 0;
-    const items = facturaActualItems.reduce((acc, it) => acc + (cantidadStockItem(it) * Number(it.costo_unitario)), 0);
-    return items + extra;
+    const extra = plataProv(document.getElementById('inputCargosExtra')?.value);
+    const items = facturaActualItems.reduce((acc, it) => acc + plataProv(cantidadStockItem(it) * Number(it.costo_unitario)), 0);
+    return plataProv(items + extra);
 }
 
 function papelVsCalculado() {
@@ -675,7 +695,8 @@ function uxbItem(item) {
 function cantidadStockItem(item) {
     const n = Number(item.cantidad_ingresada);
     if (!Number.isFinite(n) || n <= 0) return 0;
-    return item.modo_cantidad === 'CAJA' ? n * uxbItem(item) : n;
+    const bruto = item.modo_cantidad === 'CAJA' ? n * uxbItem(item) : n;
+    return pesoProv(bruto);
 }
 
 function margenSobreCostoConIva(precio, costoSinIva, ivaPct) {
@@ -984,12 +1005,12 @@ function refrescarLabelsFila(idx) {
     if (!item) return;
     const stock = cantidadStockItem(item);
     const subCel = document.getElementById(`subtotal-fila-${idx}`);
-    if (subCel) subCel.textContent = '$' + (stock * (Number(item.costo_unitario) || 0)).toFixed(2);
+    if (subCel) subCel.textContent = '$' + plataProv(stock * (Number(item.costo_unitario) || 0)).toFixed(2);
     const equiv = document.getElementById(`equiv-fila-${idx}`);
     if (equiv) {
         const uxb = uxbItem(item);
         equiv.textContent = item.modo_cantidad === 'CAJA'
-            ? `= ${stock} un. (x${uxb})`
+            ? `= ${fmtCantProv(stock)} un. (x${uxb})`
             : (uxb > 1 ? `Caja x${uxb}` : '');
     }
     const sug = document.getElementById(`sugerido-fila-${idx}`);
@@ -997,7 +1018,7 @@ function refrescarLabelsFila(idx) {
         sug.innerHTML = `Margen ${margenItem(item).toFixed(1)}% · Sugerido <b>$${precioSugeridoItem(item).toFixed(2)}</b>`;
     }
     const costoUn = document.querySelector(`[data-idx-factura="${idx}"] .inp-costo-factura`);
-    if (costoUn && document.activeElement !== costoUn) costoUn.value = Number(item.costo_unitario) || 0;
+    if (costoUn && document.activeElement !== costoUn) costoUn.value = plataProv(item.costo_unitario).toFixed(2);
     const costoCaja = document.querySelector(`[data-idx-factura="${idx}"] .inp-costo-caja`);
     if (costoCaja && document.activeElement !== costoCaja) costoCaja.value = (Number(item.costo_caja) || 0).toFixed(2);
     const precioInp = document.querySelector(`[data-idx-factura="${idx}"] .inp-precio-gondola`);
@@ -1011,7 +1032,7 @@ function onInputFilaFactura(idx, campo, valor) {
     if (!item) return;
     if (campo === 'cantidad_ingresada') {
         const n = parseFloat(valor);
-        item.cantidad_ingresada = Number.isFinite(n) ? n : 0;
+        item.cantidad_ingresada = pesoProv(n);
         syncDerivadosItem(item);
     } else if (campo === 'costo_unitario') {
         const n = parseFloat(valor);
@@ -1051,10 +1072,10 @@ function cambiarModoCantidadFila(idx, modo) {
             Swal.fire({ toast: true, position: 'top-end', icon: 'info', title: 'Este producto no tiene unidades por bulto. Cargalo en Productos.', showConfirmButton: false, timer: 2500 });
             item.modo_cantidad = 'UN';
         } else {
-            item.cantidad_ingresada = stock / uxb;
+            item.cantidad_ingresada = pesoProv(stock / uxb);
         }
     } else {
-        item.cantidad_ingresada = stock;
+        item.cantidad_ingresada = pesoProv(stock);
     }
     syncDerivadosItem(item);
     reemplazarFilaFactura(idx);
@@ -1096,7 +1117,7 @@ function scrollTablaFactura() {
 function htmlFilaFactura(item, idx) {
     syncDerivadosItem(item);
     const stock = cantidadStockItem(item);
-    const subtotal = stock * (Number(item.costo_unitario) || 0);
+    const subtotal = plataProv(stock * (Number(item.costo_unitario) || 0));
     const vencVal = item.fecha_vencimiento && item.fecha_vencimiento !== '2099-12-31' ? item.fecha_vencimiento : '';
     const uxb = uxbItem(item);
     const esCaja = item.modo_cantidad === 'CAJA';
@@ -1115,15 +1136,15 @@ function htmlFilaFactura(item, idx) {
             <tr data-idx-factura="${idx}" class="${item.producto_id ? '' : 'fila-huerfana'}">
                 <td data-label="Cantidad">
                     <div class="d-flex gap-1">
-                        <input type="number" class="form-control form-control-sm inp-fila-factura inp-cant-factura" min="0.01" step="0.01"
-                            value="${item.cantidad_ingresada}"
+                        <input type="number" class="form-control form-control-sm inp-fila-factura inp-cant-factura" min="0.001" step="0.001"
+                            value="${fmtCantProv(item.cantidad_ingresada)}"
                             oninput="onInputFilaFactura(${idx}, 'cantidad_ingresada', this.value)">
                         <select class="form-select form-select-sm sel-modo-cant" onchange="cambiarModoCantidadFila(${idx}, this.value)" title="Unidad o caja">
                             <option value="UN" ${!esCaja ? 'selected' : ''}>Un</option>
                             <option value="CAJA" ${esCaja ? 'selected' : ''}>Caja</option>
                         </select>
             </div>
-                    <small class="text-muted" id="equiv-fila-${idx}">${esCaja ? `= ${stock} un. (x${uxb})` : (uxb > 1 ? `Caja x${uxb}` : '')}</small>
+                    <small class="text-muted" id="equiv-fila-${idx}">${esCaja ? `= ${fmtCantProv(stock)} un. (x${uxb})` : (uxb > 1 ? `Caja x${uxb}` : '')}</small>
                 </td>
                 <td class="text-start" data-label="Producto">
                     ${item.producto_id
@@ -1143,7 +1164,7 @@ function htmlFilaFactura(item, idx) {
                 </td>
                 <td class="celda-costo-factura" data-label="Costo">
                     <input type="number" class="form-control form-control-sm inp-fila-factura inp-costo-factura" min="0" step="0.01"
-                        value="${item.costo_unitario}"
+                        value="${plataProv(item.costo_unitario).toFixed(2)}"
                         oninput="onInputFilaFactura(${idx}, 'costo_unitario', this.value)" title="Costo por unidad">
                     <input type="number" class="form-control form-control-sm mt-1 inp-fila-factura inp-costo-caja" min="0" step="0.01"
                         value="${Number(item.costo_caja || 0).toFixed(2)}"
@@ -1795,7 +1816,7 @@ async function confirmarIngresoMercaderia() {
             proveedor_id: parseInt(provId),
             numero_factura: numFactura,
             condicion_pago: condicion,
-            cargos_extra: cargosExtraIngresados,
+            cargos_extra: plataProv(cargosExtraIngresados),
             fecha_compra: fechaCompra,
             forzar_duplicado: dup.forzar,
             items: facturaActualItems.map(it => ({
@@ -1807,9 +1828,7 @@ async function confirmarIngresoMercaderia() {
                 texto_papel: String(it.nombre_ocr || '').slice(0, 200),
                 codigo_papel: String(it.codigo_ocr || '').slice(0, 60),
                 nuevo_precio_venta: it.actualizar_gondola
-                    ? (Number.isFinite(Number(it.nuevo_precio_venta))
-                        ? Number(it.nuevo_precio_venta)
-                        : Number(precioSugeridoItem(it).toFixed(2)))
+                    ? plataProv(Number.isFinite(Number(it.nuevo_precio_venta)) ? it.nuevo_precio_venta : precioSugeridoItem(it))
                     : null
             })),
             pago_inmediato: pagoAhora.pago
@@ -2050,7 +2069,7 @@ async function verDetalleFactura(compraId, numFactura, proveedorId, nombreProvee
         let subtotalProductos = 0;
         data.detalle.forEach(d => {
             subtotalProductos += d.subtotal;
-            html += `<tr><td class="fw-bold">${Number(d.cantidad_comprada)}</td><td class="text-start">${escapeHtmlFactura(d.descripcion_historica)}</td><td class="text-muted">$${Number(d.costo_unitario).toFixed(2)}</td><td class="fw-bold text-primary">$${Number(d.subtotal).toFixed(2)}</td></tr>`;
+            html += `<tr><td class="fw-bold">${fmtCantProv(d.cantidad_comprada)}</td><td class="text-start">${escapeHtmlFactura(d.descripcion_historica)}</td><td class="text-muted">$${plataProv(d.costo_unitario).toFixed(2)}</td><td class="fw-bold text-primary">$${plataProv(d.subtotal).toFixed(2)}</td></tr>`;
         });
         
         html += `</tbody></table></div>`;
@@ -2093,7 +2112,7 @@ function imprimirTicketDetalle(items, numFactura, proveedor, total) {
     const fecha = new Date().toLocaleDateString();
     let tablaHtml = '';
     items.forEach(i => {
-        tablaHtml += `<tr><td>${Number(i.cantidad_comprada)}</td><td>${escapeHtmlFactura(i.descripcion_historica)}</td><td>$${Number(i.costo_unitario).toFixed(2)}</td><td>$${Number(i.subtotal).toFixed(2)}</td></tr>`;
+        tablaHtml += `<tr><td>${fmtCantProv(i.cantidad_comprada)}</td><td>${escapeHtmlFactura(i.descripcion_historica)}</td><td>$${plataProv(i.costo_unitario).toFixed(2)}</td><td>$${plataProv(i.subtotal).toFixed(2)}</td></tr>`;
     });
 
     const win = window.open('', '_blank');

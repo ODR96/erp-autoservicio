@@ -6,7 +6,7 @@ import sqlite3
 from backend.database import obtener_conexion
 from backend.mod_usuarios.rutas_usuarios import VerificarRol
 from backend.mod_clientes.rutas_clientes import persistir_imputacion_fifo, _estado_cuenta_de, exigir_cuenta_habilitada, _ticket_detalle
-from backend.mod_config.rutas_config import liquidar_comision, plata
+from backend.mod_config.rutas_config import liquidar_comision, plata, plata_por, peso
 
 router = APIRouter()
 ZONA_AR = timezone(timedelta(hours=-3))
@@ -263,6 +263,20 @@ class ItemVenta(BaseModel):
     cantidad: float
     precio_unitario: float
     nombre_fantasma: Optional[str] = None
+    # Si viene, es la plata del renglón (balanza por monto). No se recomputa con los kilos.
+    subtotal: Optional[float] = None
+
+
+def _normalizar_renglon(item: ItemVenta):
+    cantidad = peso(item.cantidad)
+    precio = plata(item.precio_unitario)
+    if cantidad <= 0:
+        raise Exception("Hay un ítem con cantidad inválida.")
+    if item.subtotal is not None:
+        subtotal = plata(item.subtotal)
+    else:
+        subtotal = plata_por(cantidad, precio)
+    return cantidad, precio, subtotal
 
 class PagoMixto(BaseModel):
     metodo: str
@@ -445,6 +459,8 @@ def registrar_venta(venta: NuevaVenta, background_tasks: BackgroundTasks):
         if not usuario_id_caja:
             usuario_id_caja = 1
 
+        venta.descuento_recargo_global = plata(venta.descuento_recargo_global)
+
         cursor.execute('''
             INSERT INTO ventas_cabecera 
             (fecha_hora, usuario_id, cliente_id, tipo_comprobante, nombre_cliente_factura, documento_cliente, 
@@ -456,33 +472,34 @@ def registrar_venta(venta: NuevaVenta, background_tasks: BackgroundTasks):
         venta_id = cursor.lastrowid
         
         for item in venta.items:
+            cantidad, precio, subtotal_item = _normalizar_renglon(item)
             cursor.execute(
                 "SELECT precio_venta_final, nombre, IFNULL(costo_sin_iva, 0) as costo_sin_iva FROM productos WHERE id = ?",
                 (item.producto_id,),
             )
             prod_info = cursor.fetchone()
             if not prod_info:
-                subtotal_item = item.precio_unitario * item.cantidad
                 total_venta += subtotal_item
                 nombre_mostrar = item.nombre_fantasma if item.nombre_fantasma else "Artículo Varios"
                 cursor.execute('''
                     INSERT INTO ventas_detalle 
                     (venta_id, producto_id, descripcion_historica, cantidad, precio_unitario_historico, subtotal, costo_unitario_historico)
                     VALUES (?, 0, ?, ?, ?, ?, 0)
-                ''', (venta_id, nombre_mostrar, item.cantidad, item.precio_unitario, subtotal_item))
+                ''', (venta_id, nombre_mostrar, cantidad, precio, subtotal_item))
                 continue
                 
             precio_standard = prod_info['precio_venta_final']
             costo_fallback = prod_info['costo_sin_iva']
-            ahorro_esta_linea = (precio_standard - item.precio_unitario) * item.cantidad
-            if ahorro_esta_linea > 0: ahorro_por_promos += ahorro_esta_linea
-            subtotal_item = item.precio_unitario * item.cantidad
+            if item.subtotal is None:
+                ahorro_esta_linea = plata_por(cantidad, precio_standard) - subtotal_item
+                if ahorro_esta_linea > 0.001:
+                    ahorro_por_promos += ahorro_esta_linea
             total_venta += subtotal_item
             
             costo_unitario = costo_y_descuento_linea(
                 cursor,
                 item.producto_id,
-                item.cantidad,
+                cantidad,
                 venta_id,
                 venta.cajero_nombre,
                 fecha_actual,
@@ -493,8 +510,9 @@ def registrar_venta(venta: NuevaVenta, background_tasks: BackgroundTasks):
                 INSERT INTO ventas_detalle 
                 (venta_id, producto_id, descripcion_historica, cantidad, precio_unitario_historico, subtotal, costo_unitario_historico)
                 VALUES (?, ?, ?, ?, ?, ?, ?)
-            ''', (venta_id, item.producto_id, prod_info['nombre'], item.cantidad, item.precio_unitario, subtotal_item, costo_unitario))
+            ''', (venta_id, item.producto_id, prod_info['nombre'], cantidad, precio, subtotal_item, costo_unitario))
         
+        total_venta = plata(total_venta)
         total_con_descuento = total_venta + venta.descuento_recargo_global
         cobrar_recargo = bool(venta.recargo_cobrado) and not bool(venta.absorber_recargo)
         if venta.absorber_recargo:

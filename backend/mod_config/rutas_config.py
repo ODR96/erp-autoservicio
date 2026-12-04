@@ -94,7 +94,18 @@ asegurar_comisiones_medio()
 
 
 def plata(valor) -> float:
-    return float(Decimal(str(valor)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
+    return float(Decimal(str(valor or 0)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
+
+
+def peso(valor) -> float:
+    """Gramos: 3 decimales, half up. La misma regla que la caja."""
+    return float(Decimal(str(valor or 0)).quantize(Decimal("0.001"), rounding=ROUND_HALF_UP))
+
+
+def plata_por(cantidad, precio) -> float:
+    """Total de un renglón. La multiplicación no pasa por float."""
+    total = Decimal(str(cantidad or 0)) * Decimal(str(precio or 0))
+    return float(total.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
 
 
 def clasificar_medio(metodo: str) -> str:

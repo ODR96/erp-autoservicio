@@ -809,6 +809,29 @@ function esPesablePos(p) {
     return (p.unidad_medida || '').toLowerCase().includes('kg') || String(p.tipo_venta || '').toUpperCase() === 'PESO';
 }
 
+/** Centavos, half up. La misma cuenta que plata() en el servidor. */
+function plataPos(n) {
+    const x = Number(n);
+    if (!Number.isFinite(x)) return 0;
+    const signo = x < 0 ? -1 : 1;
+    return signo * Math.round((Math.abs(x) + 1e-8) * 100) / 100;
+}
+
+/** Gramos: 3 decimales, half up. */
+function pesoPos(n) {
+    const x = Number(n);
+    if (!Number.isFinite(x)) return 0;
+    const signo = x < 0 ? -1 : 1;
+    return signo * Math.round((Math.abs(x) + 1e-8) * 1000) / 1000;
+}
+
+function fmtCantPos(cantidad, pesable) {
+    const n = pesoPos(cantidad);
+    if (pesable) return n.toFixed(3);
+    if (Math.abs(n - Math.round(n)) < 0.0005) return String(Math.round(n));
+    return n.toFixed(3).replace(/0+$/, '').replace(/\.$/, '');
+}
+
 /** Reglas que valen hoy (Argentina). El catálogo offline trae también las que arrancan más adelante. */
 function reglasVigentesPos(p) {
     const hoy = fechaHoyARPos();
@@ -817,7 +840,7 @@ function reglasVigentesPos(p) {
     );
 }
 
-const redondearCent = (n) => Math.round(n * 100) / 100;
+const redondearCent = plataPos;
 
 /**
  * Devuelve los renglones que se cobran: [{cantidad, precio}] y una etiqueta para la pantalla.
@@ -826,36 +849,41 @@ const redondearCent = (n) => Math.round(n * 100) / 100;
  */
 function lineasDePrecio(p) {
     const lista = Number(p.precio_venta_final) || 0;
-    const cant = Number(p.cantidad) || 0;
-    const base = { lineas: [{ cantidad: cant, precio: lista }], etiqueta: '', total: redondearCent(lista * cant) };
-    if (p.precio_modificado_manual || cant <= 0) return base;
+    const cantRedonda = pesoPos(p.cantidad);
+    const cantLinea = (!esPesablePos(p) && Math.abs(cantRedonda - Math.round(cantRedonda)) < 0.0005) ? Math.round(cantRedonda) : cantRedonda;
+    const base = { lineas: [{ cantidad: cantLinea, precio: lista }], etiqueta: '', total: plataPos(lista * cantLinea) };
+    if (p.importe_fijo != null && Number(p.importe_fijo) > 0 && !p.precio_modificado_manual) {
+        const total = plataPos(p.importe_fijo);
+        return { lineas: [{ cantidad: cantLinea, precio: lista, subtotal: total }], etiqueta: '', total };
+    }
+    if (p.precio_modificado_manual || cantLinea <= 0) return base;
 
     const reglas = reglasVigentesPos(p);
     let mejor = base;
 
     const volumen = reglas
-        .filter((r) => (r.tipo || 'VOLUMEN') === 'VOLUMEN' && cant >= Number(r.cantidad_minima))
+        .filter((r) => (r.tipo || 'VOLUMEN') === 'VOLUMEN' && cantLinea >= Number(r.cantidad_minima))
         .sort((a, b) => b.cantidad_minima - a.cantidad_minima)[0];
     if (volumen) {
         const precio = Number(volumen.precio_oferta_unitario);
-        const total = redondearCent(precio * cant);
+        const total = plataPos(precio * cantLinea);
         if (total < mejor.total) {
             const etiqueta = Number(volumen.cantidad_minima) <= 1 ? 'Oferta aplicada' : `Promo x${volumen.cantidad_minima} aplicada`;
-            mejor = { lineas: [{ cantidad: cant, precio }], etiqueta, total };
+            mejor = { lineas: [{ cantidad: cantLinea, precio }], etiqueta, total };
         }
     }
 
-    if (!esPesablePos(p) && Number.isInteger(cant)) {
+    if (!esPesablePos(p) && Number.isInteger(cantLinea)) {
         reglas.filter((r) => r.tipo === 'PACK' && Number(r.precio_pack) > 0).forEach((r) => {
             const n = Number(r.cantidad_minima);
-            if (!Number.isInteger(n) || n < 2 || cant < n) return;
-            const packs = Math.floor(cant / n);
-            const sueltas = cant - packs * n;
+            if (!Number.isInteger(n) || n < 2 || cantLinea < n) return;
+            const packs = Math.floor(cantLinea / n);
+            const sueltas = cantLinea - packs * n;
             // Para abajo: el pack nunca sale más caro que el cartel.
             const precioPackUnit = Math.floor((Number(r.precio_pack) / n) * 100) / 100;
             const lineas = [{ cantidad: packs * n, precio: precioPackUnit }];
             if (sueltas > 0) lineas.push({ cantidad: sueltas, precio: lista });
-            const total = redondearCent(lineas.reduce((s, l) => s + l.precio * l.cantidad, 0));
+            const total = lineas.reduce((s, l) => plataPos(s + plataPos(l.precio * l.cantidad)), 0);
             if (total < mejor.total) {
                 const nombrePack = Number(r.precio_pack) === redondearCent(lista * (n - 1)) ? `${n}x${n - 1}` : `${n} por $${Number(r.precio_pack).toFixed(2)}`;
                 const etiqueta = `Pack ${nombrePack} ×${packs}` + (sueltas ? ` + ${sueltas} suelta${sueltas > 1 ? 's' : ''}` : '');
@@ -931,23 +959,21 @@ function htmlAvisosPromo(p, enTicket) {
 function agregarAlCarrito(p) {
     // 1. Detectamos si el producto se vende por peso
     // (Ajustá 'PESO' o 'Kg' según cómo lo hayas escrito en tu base de datos)
-    const esPesable = (p.tipo_venta === 'PESO' || p.tipo_venta === 'Peso' || p.unidad_medida === 'Kg' || p.unidad_medida === 'KG');
-
-    if (esPesable) {
-        // 2. Si es pesable, frenamos todo y abrimos la balanza bidireccional
+    if (esPesablePos(p)) {
+        const precioKg = Number(p.precio_venta_final) || 0;
         Swal.fire({
             title: '⚖️ Producto por Peso',
             html: `
-                <h5 class="text-primary fw-bold">${p.nombre}</h5>
-                <p class="mb-3 text-muted">Precio por Kg: $${p.precio_venta_final.toFixed(2)}</p>
+                <h5 class="text-primary fw-bold">${escHtmlPos(p.nombre)}</h5>
+                <p class="mb-3 text-muted">Precio por Kg: $${precioKg.toFixed(2)}</p>
                 <div class="row g-2 text-start px-2">
                     <div class="col-6">
                         <label class="form-label fw-bold small text-secondary">Peso (KG)</label>
-                        <input type="number" id="swal-peso" class="form-control border-primary form-control-lg text-center fw-bold" step="0.005" min="0" placeholder="Ej: 0.250" autocomplete="off">
+                        <input type="number" id="swal-peso" class="form-control border-primary form-control-lg text-center fw-bold" step="0.001" min="0" placeholder="Ej: 0.250" autocomplete="off">
                     </div>
                     <div class="col-6">
                         <label class="form-label fw-bold small text-success">Por Monto ($)</label>
-                        <input type="number" id="swal-monto" class="form-control border-success form-control-lg text-center fw-bold" step="10" min="0" placeholder="Ej: 2000" autocomplete="off">
+                        <input type="number" id="swal-monto" class="form-control border-success form-control-lg text-center fw-bold" step="0.01" min="0" placeholder="Ej: 2000" autocomplete="off">
                     </div>
                 </div>
             `,
@@ -959,56 +985,75 @@ function agregarAlCarrito(p) {
                 const inputPeso = document.getElementById('swal-peso');
                 const inputMonto = document.getElementById('swal-monto');
                 inputPeso.focus();
-                mult = 1; // Anulamos el multiplicador manual si lo usó por error
+                inputPeso.dataset.origen = 'peso';
+                mult = 1;
 
-                // MAGIA: Si escribe Kilos, calcula la Plata
                 inputPeso.addEventListener('input', () => {
-                    let kilos = parseFloat(inputPeso.value) || 0;
-                    inputMonto.value = (kilos * p.precio_venta_final).toFixed(2);
+                    inputPeso.dataset.origen = 'peso';
+                    const kilos = parseFloat(inputPeso.value) || 0;
+                    inputMonto.value = plataPos(kilos * precioKg).toFixed(2);
                 });
 
-                // MAGIA INVERSA: Si escribe Plata, calcula los Kilos
                 inputMonto.addEventListener('input', () => {
-                    let plata = parseFloat(inputMonto.value) || 0;
-                    inputPeso.value = (plata / p.precio_venta_final).toFixed(3);
+                    inputPeso.dataset.origen = 'monto';
+                    const monto = parseFloat(inputMonto.value) || 0;
+                    inputPeso.value = precioKg > 0 ? pesoPos(monto / precioKg).toFixed(3) : '';
                 });
 
-                // Escuchamos el Enter en cualquiera de los dos cuadros
                 inputPeso.addEventListener('keypress', (e) => { if (e.key === 'Enter') Swal.clickConfirm(); });
                 inputMonto.addEventListener('keypress', (e) => { if (e.key === 'Enter') Swal.clickConfirm(); });
             },
             preConfirm: () => {
-                const kilosFinales = parseFloat(document.getElementById('swal-peso').value);
-                if (!kilosFinales || kilosFinales <= 0) {
+                const inputPeso = document.getElementById('swal-peso');
+                const inputMonto = document.getElementById('swal-monto');
+                if (inputPeso.dataset.origen === 'monto') {
+                    const monto = plataPos(parseFloat(inputMonto.value));
+                    if (!(monto > 0) || !(precioKg > 0)) {
+                        Swal.showValidationMessage('Ingrese un monto mayor a 0');
+                        return false;
+                    }
+                    return { kilos: pesoPos(monto / precioKg), importe: monto };
+                }
+                const kilos = pesoPos(parseFloat(inputPeso.value));
+                if (!(kilos > 0)) {
                     Swal.showValidationMessage('Ingrese un peso o monto mayor a 0');
                     return false;
                 }
-                return kilosFinales;
+                return { kilos, importe: null };
             }
         }).then((result) => {
-            if (result.isConfirmed && result.value > 0) {
-                let kilos = result.value;
-
-                // Agregamos al carrito con la cantidad en Kilos
-                const existe = carrito.find(x => x.id === p.id);
-                if (existe) {
-                    existe.cantidad += kilos;
-                } else {
-                    carrito.push({ ...p, cantidad: kilos });
-                }
-                actualizarTabla();
-            } else {
-                inputScan.focus(); // Si cancela, volvemos el foco al lector
+            if (!result.isConfirmed || !result.value) {
+                inputScan.focus();
+                return;
             }
+            const kilos = result.value.kilos;
+            const importe = result.value.importe;
+            const existe = carrito.find(x => x.id === p.id);
+            if (existe) {
+                if (!existe.precio_modificado_manual && (importe != null || existe.importe_fijo != null)) {
+                    const previo = existe.importe_fijo != null
+                        ? Number(existe.importe_fijo)
+                        : plataPos(Number(existe.cantidad) * Number(existe.precio_venta_final));
+                    const suma = importe != null ? importe : plataPos(kilos * Number(existe.precio_venta_final || precioKg));
+                    existe.importe_fijo = plataPos(previo + suma);
+                }
+                existe.cantidad = pesoPos(Number(existe.cantidad) + kilos);
+            } else {
+                const fila = { ...p, cantidad: kilos };
+                if (importe != null) fila.importe_fijo = importe;
+                carrito.push(fila);
+            }
+            actualizarTabla();
         });
 
     } else {
-        // 3. LÓGICA NORMAL (Para productos por unidad como galletitas o latas)
         const existe = carrito.find(x => x.id === p.id);
+        const suma = pesoPos(mult);
         if (existe) {
-            existe.cantidad += mult;
+            delete existe.importe_fijo;
+            existe.cantidad = pesoPos(Number(existe.cantidad) + suma);
         } else {
-            carrito.push({ ...p, cantidad: mult });
+            carrito.push({ ...p, cantidad: suma });
         }
         mult = 1;
         actualizarTabla();
@@ -1044,15 +1089,19 @@ async function cambiarPrecioManual(index) {
 }
 
 function aplicarPrecioCambiado(index, nuevoPrecio) {
-    carrito[index].precio_venta_final = nuevoPrecio;
+    carrito[index].precio_venta_final = plataPos(nuevoPrecio);
+    delete carrito[index].importe_fijo;
     carrito[index].precio_modificado_manual = true; // El escudo anti-promos
     actualizarTabla();
     inputScan.focus();
 }
 
 function cambiarCantidad(i, delta) {
-    carrito[i].cantidad += delta;
-    if (carrito[i].cantidad <= 0) carrito.splice(i, 1);
+    const fila = carrito[i];
+    delete fila.importe_fijo;
+    const siguiente = pesoPos(Number(fila.cantidad) + delta);
+    fila.cantidad = (!esPesablePos(fila) && Math.abs(siguiente - Math.round(siguiente)) < 0.0005) ? Math.round(siguiente) : siguiente;
+    if (fila.cantidad <= 0) carrito.splice(i, 1);
     actualizarTabla(); inputScan.focus();
 }
 
@@ -1123,14 +1172,14 @@ function actualizarTabla() {
             ? `<br><span class="badge bg-warning text-dark mt-1" style="font-size:0.65rem;">${escHtmlPos(calc.etiqueta)}</span>`
             : '';
 
-        const sub = calc.total; subtotalVenta += sub;
-        const unidad = (p.unidad_medida || "Un").toLowerCase().includes("kg") || p.tipo_venta === 'PESO' ? "Kg" : "un.";
+        const sub = calc.total; subtotalVenta = plataPos(subtotalVenta + sub);
+        const unidad = esPesablePos(p) ? "Kg" : "un.";
 
         tbody.innerHTML += `
             <div class="ticket-item">
                 <div class="d-flex align-items-center justify-content-center gap-1">
                     <button class="btn btn-sm btn-light border py-0 px-1 text-danger fw-bold" onclick="cambiarCantidad(${i}, -1)">-</button>
-                    <span class="fw-bold px-1" style="font-size: 0.95rem;">${p.cantidad} <small class="text-muted">${unidad}</small></span>
+                    <span class="fw-bold px-1" style="font-size: 0.95rem;">${fmtCantPos(p.cantidad, esPesablePos(p))} <small class="text-muted">${unidad}</small></span>
                     <button class="btn btn-sm btn-light border py-0 px-1 text-success fw-bold" onclick="cambiarCantidad(${i}, 1)">+</button>
                 </div>
                 <div class="text-start fw-bold" style="line-height:1.1;">${escHtmlPos(p.nombre)}${badgePromo}${htmlAvisosPromo(p, true)}</div>
@@ -1145,15 +1194,16 @@ function actualizarTabla() {
     totalVenta = subtotalVenta;
 
     if (porcentajeDescuento > 0 && subtotalVenta > 0) {
-        let desc = subtotalVenta * (porcentajeDescuento / 100); totalVenta -= desc;
+        let desc = plataPos(subtotalVenta * (porcentajeDescuento / 100)); totalVenta = plataPos(subtotalVenta - desc);
         cajaModificador.innerText = `Descuento ${porcentajeDescuento}% (-$${desc.toFixed(2)})`;
         cajaModificador.classList.remove("d-none", "text-danger"); cajaModificador.classList.add("text-success");
     } else if (porcentajeRecargo > 0 && subtotalVenta > 0) {
-        let rec = subtotalVenta * (porcentajeRecargo / 100); totalVenta += rec;
+        let rec = plataPos(subtotalVenta * (porcentajeRecargo / 100)); totalVenta = plataPos(subtotalVenta + rec);
         cajaModificador.innerText = `Recargo ${porcentajeRecargo}% (+$${rec.toFixed(2)})`;
         cajaModificador.classList.remove("d-none", "text-success"); cajaModificador.classList.add("text-danger");
     } else {
         cajaModificador.classList.add("d-none");
+        totalVenta = plataPos(subtotalVenta);
     }
 
     document.getElementById("visorTotal").innerText = `$ ${totalVenta.toFixed(2)}`;
@@ -1340,17 +1390,21 @@ async function procesarVentaBackend(metodoPago, montoEntregado, arrayPagosMixtos
         }
 
         // Un pack con sobrante viaja en dos renglones: el ticket muestra el pack aparte.
-        return lineasDePrecio(p).lineas.map((l) => ({
-            producto_id: idLimpio, // <-- MANDAMOS EL NÚMERO LIMPIO
-            cantidad: l.cantidad,
-            precio_unitario: l.precio,
-            nombre_fantasma: p.nombre
-        }));
+        return lineasDePrecio(p).lineas.map((l) => {
+            const fila = {
+                producto_id: idLimpio,
+                cantidad: l.cantidad,
+                precio_unitario: plataPos(l.precio),
+                nombre_fantasma: p.nombre
+            };
+            if (l.subtotal != null) fila.subtotal = plataPos(l.subtotal);
+            return fila;
+        });
     });
 
     let descuentoRecargoTotal = 0;
-    if (porcentajeDescuento > 0) descuentoRecargoTotal = -(subtotalVenta * (porcentajeDescuento / 100));
-    else if (porcentajeRecargo > 0) descuentoRecargoTotal = (subtotalVenta * (porcentajeRecargo / 100));
+    if (porcentajeDescuento > 0) descuentoRecargoTotal = -plataPos(subtotalVenta * (porcentajeDescuento / 100));
+    else if (porcentajeRecargo > 0) descuentoRecargoTotal = plataPos(subtotalVenta * (porcentajeRecargo / 100));
 
     const payloadVenta = {
         metodo_pago: metodoPago,
@@ -1563,10 +1617,6 @@ async function confirmarCobroEfectivo() {
 
 // ===== COMISIÓN DEL MEDIO (la pone Configuración; el cajero no la tipea) =====
 let comisionesMedio = null;
-
-function plataPos(n) {
-    return Math.round(Number(n) * 100) / 100;
-}
 
 function codigoMedio(metodo) {
     const m = String(metodo || '').toUpperCase();
@@ -3187,8 +3237,9 @@ async function imprimirTicket80mm(ticketId, pagoReal = null, vueltoReal = null, 
 
             if (!ventaOffline) return Swal.fire('Error', 'Ticket offline no encontrado en la memoria.', 'error');
 
-            let subtotalArticulos = ventaOffline.items.reduce((acc, i) => acc + (i.cantidad * i.precio_unitario), 0);
-            let totalCobrado = subtotalArticulos + (ventaOffline.descuento_recargo_global || 0);
+            let subtotalArticulos = ventaOffline.items.reduce((acc, i) => acc + (i.subtotal != null ? Number(i.subtotal) : plataPos(i.cantidad * i.precio_unitario)), 0);
+            subtotalArticulos = plataPos(subtotalArticulos);
+            let totalCobrado = plataPos(subtotalArticulos + (ventaOffline.descuento_recargo_global || 0));
 
             // Fabricamos el "sobre" falso para que la impresora lo entienda
             ticket = {
@@ -3200,9 +3251,9 @@ async function imprimirTicket80mm(ticketId, pagoReal = null, vueltoReal = null, 
                 detalle_compra: ventaOffline.items.map(item => ({
                     cantidad: item.cantidad,
                     nombre: item.nombre_fantasma,
-                    unidad_medida: "un",
+                    unidad_medida: item.unidad_medida || "un",
                     precio_unitario: item.precio_unitario,
-                    subtotal: item.cantidad * item.precio_unitario
+                    subtotal: item.subtotal != null ? item.subtotal : plataPos(item.cantidad * item.precio_unitario)
                 })),
                 totales: {
                     subtotal_articulos: subtotalArticulos,
@@ -3275,7 +3326,7 @@ async function imprimirTicket80mm(ticketId, pagoReal = null, vueltoReal = null, 
             let unidad = (item.unidad_medida || "un").toLowerCase().includes("kg") ? "Kg" : "un.";
             html += `
                 <tr>
-                    <td class="left">${item.cantidad} <span style="font-size: 10px;">${unidad}</span></td>
+                    <td class="left">${fmtCantPos(item.cantidad, String(item.unidad_medida || '').toLowerCase().includes('kg'))} <span style="font-size: 10px;">${unidad}</span></td>
                     <td>${item.nombre}</td>
                     <td class="right">$${item.precio_unitario.toFixed(2)}</td>
                     <td class="right">$${item.subtotal.toFixed(2)}</td>
@@ -3381,7 +3432,7 @@ function imprimirRemitoFiado(cliente, total, articulos) {
 
             htmlCuerpo += `
                     <tr>
-                        <td class="left">${p.cantidad} <span style="font-size:10px;">${unidad}</span></td>
+                        <td class="left">${fmtCantPos(p.cantidad, esPesablePos(p))} <span style="font-size:10px;">${unidad}</span></td>
                         <td class="left">${escHtmlPos(p.nombre)}${detallePromo}</td>
                         <td class="right">$${calc.total.toFixed(2)}</td>
                     </tr>`;
