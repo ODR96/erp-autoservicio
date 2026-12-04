@@ -201,12 +201,12 @@ function dibujarTablaCatalogo(listaProductos, estadoSeleccionado) {
         let catReal = categoriasGlobales.find(c => c.id === p.categoria_id);
         let nombreCat = catReal ? catReal.nombre : 'Sin Rubro';
 
-        let costoF = costoConIvaLista(p).toLocaleString('es-AR', {minimumFractionDigits: 2});
-        let costoNetoF = (Number(p.costo_sin_iva) || 0).toLocaleString('es-AR', {minimumFractionDigits: 2});
+        let costoF = fmtPlataProd(costoConIvaLista(p));
+        let costoNetoF = fmtPlataProd(p.costo_sin_iva);
         let ivaLista = alicuotaFicha(p.porcentaje_iva);
         let ivaListaTxt = ivaLista > 0 ? `s/IVA · ${String(ivaLista).replace('.', ',')} %` : 'Exento';
         let unidad = p.unidad_medida && p.unidad_medida !== 'Unidad' ? `x ${p.unidad_medida}` : '';
-        let precioF = (p.precio_venta_final || 0).toLocaleString('es-AR', {minimumFractionDigits: 2}) + ` <span class="small text-muted">${unidad}</span>`;
+        let precioF = fmtPlataProd(p.precio_venta_final) + ` <span class="small text-muted">${unidad}</span>`;
         
         let claseFila = estadoSeleccionado === "0" ? 'producto-inactivo' : '';
         
@@ -1070,7 +1070,7 @@ async function abrirEditarProducto(id, pestana = 'precios') {
                     
                     let detalle = m.motivo ? `<br><small class="text-muted fw-normal">${htmlTxt(m.motivo)}</small>` : '';
                     if (m.costo_perdido != null && Number(m.costo_perdido) > 0) {
-                        detalle += `<br><small class="text-danger">Pérdida $ ${Number(m.costo_perdido).toLocaleString('es-AR', {minimumFractionDigits: 2})}</small>`;
+                        detalle += `<br><small class="text-danger">Pérdida $ ${Number(m.costo_perdido).toLocaleString('es-AR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</small>`;
                     }
 
                     tbHist.innerHTML += `<tr>
@@ -1134,7 +1134,7 @@ async function guardarProductoCompleto() {
         if (teorico > 0.009 && Math.abs(teorico - costoForm) > 0.05) {
             const ok = await Swal.fire({
                 title: 'Costo del pack desactualizado',
-                html: `Los componentes suman <b>$ ${teorico.toLocaleString('es-AR', { minimumFractionDigits: 2 })}</b> y el combo está en <b>$ ${costoForm.toLocaleString('es-AR', { minimumFractionDigits: 2 })}</b>.`,
+                html: `Los componentes suman <b>$ ${teorico.toLocaleString('es-AR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</b> y el combo está en <b>$ ${costoForm.toLocaleString('es-AR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</b>.`,
                 icon: 'warning',
                 showDenyButton: true,
                 showCancelButton: true,
@@ -1223,7 +1223,7 @@ function actualizarCostoMermaEstimado() {
     if (mermaSinLote) {
         const importe = parseFloat(document.getElementById('mermaImporte').value) || 0;
         const perdido = importe > 0 ? importe : Math.max(0, cantidad) * (Number(mermaSinLote.costo_sin_iva) || 0);
-        caja.textContent = `Pérdida estimada: $ ${perdido.toLocaleString('es-AR', {minimumFractionDigits: 2})}`;
+        caja.textContent = `Pérdida estimada: $ ${perdido.toLocaleString('es-AR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
         caja.classList.remove('text-muted');
         caja.classList.add('text-danger');
         return;
@@ -1240,7 +1240,7 @@ function actualizarCostoMermaEstimado() {
     }
 
     const perdido = Math.max(0, cantidad) * costoUnit;
-    caja.textContent = `Pérdida estimada: $ ${perdido.toLocaleString('es-AR', {minimumFractionDigits: 2})}`;
+    caja.textContent = `Pérdida estimada: $ ${perdido.toLocaleString('es-AR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
     caja.classList.remove('text-muted');
     caja.classList.add('text-danger');
 }
@@ -1272,7 +1272,7 @@ async function abrirModalMerma(id, nombre) {
 
         lotesMermaActuales = prod.lotes;
         prod.lotes.forEach(l => {
-            const costoTxt = (Number(l.costo) || 0).toLocaleString('es-AR', {minimumFractionDigits: 2});
+            const costoTxt = (Number(l.costo) || 0).toLocaleString('es-AR', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
             selectLote.innerHTML += `<option value="${l.lote_id}">Lote: ${htmlTxt(l.lote || 'S/N')} - Disp: ${fmtCantProd(l.stock, prod.unidad_medida)} (Costo $ ${costoTxt} · Venc: ${htmlTxt(l.vence)})</option>`;
         });
 
@@ -1334,7 +1334,7 @@ async function confirmarMerma() {
         const perdido = Number(data.costo_perdido || 0);
         const textoPlata = data.impacto_ganancia === false
             ? 'Stock ajustado. Sin impacto en ganancia (ajuste de facturación).'
-            : `Stock descontado. Pérdida registrada: $ ${perdido.toLocaleString('es-AR', {minimumFractionDigits: 2})}`;
+            : `Stock descontado. Pérdida registrada: $ ${perdido.toLocaleString('es-AR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
 
         await Swal.fire('¡Merma Registrada!', textoPlata, 'success');
         bootstrap.Modal.getInstance(document.getElementById('modalMerma')).hide();
@@ -1577,8 +1577,8 @@ function dibujarTablaComponentes() {
             <tr>
                 <td>${htmlTxt(c.nombre)}</td>
                 <td class="text-center fw-bold">${c.cantidad}</td>
-                <td class="text-end">$ ${costo.toLocaleString('es-AR', { minimumFractionDigits: 2 })}</td>
-                <td class="text-end fw-bold">$ ${subt.toLocaleString('es-AR', { minimumFractionDigits: 2 })}</td>
+                <td class="text-end">$ ${costo.toLocaleString('es-AR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</td>
+                <td class="text-end fw-bold">$ ${subt.toLocaleString('es-AR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</td>
                 <td class="text-center">
                     <button type="button" class="btn btn-sm text-danger border-0" onclick="borrarComponenteUI(${idx})"><i class="bi bi-trash"></i></button>
                 </td>
