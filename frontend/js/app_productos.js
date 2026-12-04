@@ -596,6 +596,19 @@ function calcularPrecioAutomatico() {
     pintarLeyendaCostoIva();
 }
 
+/** El IVA no reescribe el precio. El margen se vuelve a medir contra el costo con la alícuota nueva. */
+function alCambiarIvaFicha() {
+    pintarLeyendaCostoIva();
+    const costo = parseFloat(document.getElementById('inputCosto').value) || 0;
+    const iva = parseFloat(document.getElementById('inputIva').value) || 0;
+    const precio = parseFloat(document.getElementById('inputPrecioVenta').value) || 0;
+    const margen = document.getElementById('inputMargen');
+    const base = costo * (1 + iva / 100);
+    if (margen && base > 0 && precio > 0) {
+        margen.value = (((precio / base) - 1) * 100).toFixed(2);
+    }
+}
+
 function pintarLeyendaCostoIva() {
     const caja = document.getElementById('leyendaCostoIva');
     if (!caja) return;
