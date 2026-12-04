@@ -1527,10 +1527,11 @@ async function ocrBorradorFactura() {
         }
         const h = ocr.n_huerfanos || 0;
         const a = ocr.n_avisos || 0;
+        const ya = ocr.n_ya_estaban || 0;
         const avisosFactura = Array.isArray(ocr.avisos) ? ocr.avisos.join(' ') : '';
         Swal.fire({
             title: 'Papel leído',
-            text: `${ocr.n_items || facturaActualItems.length} ítems. ${h ? h + ' sin catálogo: vinculá o dalos de alta. ' : ''}${a ? a + ' con aviso: revisalos. ' : ''}${avisosFactura ? avisosFactura + ' ' : ''}No se tocó stock.`,
+            text: `${ocr.n_items || facturaActualItems.length} ítems. ${ya ? ya + ' ya estaban en la lista. ' : ''}${h ? h + ' sin catálogo: vinculá o dalos de alta. ' : ''}${a ? a + ' con aviso: revisalos. ' : ''}${avisosFactura ? avisosFactura + ' ' : ''}No se tocó stock.`,
             icon: a || avisosFactura ? 'warning' : 'success'
         });
     } catch (e) {

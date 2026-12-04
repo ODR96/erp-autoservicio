@@ -1611,6 +1611,20 @@ def _guardar_parseo_ocr(borrador_id: int, parsed: dict, sumar: bool = False) -> 
         conexion.close()
 
 
+def _lecturas_de_cada_foto(fila, cursor) -> list:
+    """Una lectura por foto. Juntas, Gemini se queda con un solo comprobante."""
+    lector = _lector_gemini()
+    if lector:
+        archivos = _archivos_para_lector(fila)
+        if not archivos:
+            return [{"estado": "sin_imagen"}]
+        return [lector.leer_factura([archivo]) for archivo in archivos]
+    imagenes = _fotos_a_imagenes_ocr(cursor, fila)
+    if not imagenes:
+        return [{"estado": "sin_imagen"}]
+    return [_llamar_ocr_openai([imagen]) for imagen in imagenes]
+
+
 def _ocr_borrador_completo(borrador_id: int) -> dict:
     conexion = obtener_conexion()
     conexion.row_factory = sqlite3.Row
@@ -1620,16 +1634,54 @@ def _ocr_borrador_completo(borrador_id: int) -> dict:
         fila = _fila_borrador(cursor, borrador_id)
         if not fila:
             return {"estado": "error", "detalle": "Borrador no encontrado."}
-        lector = _lector_gemini()
-        if lector:
-            parsed = lector.leer_factura(_archivos_para_lector(fila))
-        else:
-            parsed = _llamar_ocr_openai(_fotos_a_imagenes_ocr(cursor, fila))
-        if parsed.get("estado") in ("sin_clave", "sin_imagen", "error"):
-            return parsed
-        res = _aplicar_parseo_ocr(cursor, fila, parsed)
+        lecturas = _lecturas_de_cada_foto(fila, cursor)
+    except Exception as e:
+        print(f"OCR borrador: {e}")
+        return {"estado": "error", "detalle": str(e)[:200]}
+    finally:
+        conexion.close()
+
+    if len(lecturas) == 1 and lecturas[0].get("estado") in ("sin_clave", "sin_imagen", "error"):
+        return lecturas[0]
+
+    conexion = obtener_conexion()
+    conexion.row_factory = sqlite3.Row
+    cursor = conexion.cursor()
+    try:
+        aplicado = None
+        mano = None
+        errores = []
+        nuevos = 0
+        ya = 0
+        avisos = []
+        for parsed in lecturas:
+            if parsed.get("estado") == "sin_clave":
+                return parsed
+            if parsed.get("mano"):
+                mano = parsed
+                continue
+            if parsed.get("estado") != "ok":
+                errores.append(parsed)
+                continue
+            fila = _fila_borrador(cursor, borrador_id)
+            if not fila:
+                return {"estado": "error", "detalle": "Borrador no encontrado."}
+            res = _aplicar_parseo_ocr(cursor, fila, parsed, sumar=aplicado is not None)
+            nuevos += res.get("n_nuevos") or 0
+            ya += res.get("n_ya_estaban") or 0
+            avisos.extend(res.get("avisos") or [])
+            aplicado = res
+        if aplicado is None:
+            if mano:
+                return mano
+            return errores[0] if errores else {"estado": "sin_imagen"}
+        if len(lecturas) > 1:
+            avisos.append("Cada foto se leyó sola. Si eran dos comprobantes, el total de arriba es el de la primera.")
+        aplicado["n_nuevos"] = nuevos
+        aplicado["n_ya_estaban"] = ya
+        aplicado["avisos"] = avisos
         conexion.commit()
-        return res
+        return aplicado
     except Exception as e:
         conexion.rollback()
         print(f"OCR borrador: {e}")
